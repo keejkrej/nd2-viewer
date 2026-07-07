@@ -482,6 +482,44 @@ elseif(UNIX AND NOT APPLE)
     COMPONENT Runtime
     OPTIONAL
   )
+
+  # Bundle vcpkg shared libraries that the release binary links against dynamically.
+  # These are not static-linked by vcpkg (pulse, dbus) and need to ship alongside the app.
+  file(GLOB _nd2viewer_vcpkg_shared_libs
+    "${CMAKE_BINARY_DIR}/vcpkg_installed/x64-linux/lib/libpulse.so.0*"
+    "${CMAKE_BINARY_DIR}/vcpkg_installed/x64-linux/lib/libdbus-1.so.3*"
+    "${CMAKE_BINARY_DIR}/vcpkg_installed/x64-linux/lib/libpipewire-0.3.so*"
+    "${CMAKE_BINARY_DIR}/vcpkg_installed/x64-linux/lib/pulseaudio/libpulsecommon-*.so"
+  )
+  foreach(_vcpkg_so IN LISTS _nd2viewer_vcpkg_shared_libs)
+    get_filename_component(_vcpkg_so_name "${_vcpkg_so}" NAME)
+    if(IS_SYMLINK "${_vcpkg_so}")
+      # Resolve the symlink so the actual file is packaged.
+      get_filename_component(_vcpkg_so_real "${_vcpkg_so}" REALPATH)
+      install(FILES "${_vcpkg_so_real}"
+        DESTINATION "lib"
+        RENAME "${_vcpkg_so_name}"
+        COMPONENT Runtime
+      )
+    else()
+      install(FILES "${_vcpkg_so}"
+        DESTINATION "lib"
+        COMPONENT Runtime
+      )
+    endif()
+  endforeach()
+
+  # Install the post-install helper script and .desktop file into the bundle.
+  install(PROGRAMS "${CMAKE_CURRENT_SOURCE_DIR}/scripts/linux-install.sh"
+    DESTINATION "."
+    COMPONENT Runtime
+    RENAME "install.sh"
+  )
+  install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/src/resources/app-icon.svg"
+    DESTINATION "."
+    COMPONENT Runtime
+    RENAME "nd2-viewer.svg"
+  )
 endif()
 
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/README.md"

@@ -136,6 +136,32 @@ To produce a Linux archive package, run:
 
 That script assumes a completed release build in `build-linux-release` and writes a portable archive into `dist`. The default generator is `TGZ`; use `--generator TXZ` or `--generator ZIP` if needed.
 
+The Linux tarball bundles the app binary, the Nikon SDK shared libraries, the vcpkg shared libraries (PulseAudio, D-Bus, PipeWire), and an `install.sh` script. To install on a deployment machine:
+
+```bash
+tar xzf nd2-viewer-0.1.8-Linux.tar.gz
+cd nd2-viewer-0.1.8-Linux
+./install.sh
+```
+
+The `install.sh` script checks for missing runtime packages and offers to install them with `apt` (requires `sudo`). If you prefer to install them manually, the runtime packages needed on Ubuntu/Debian are:
+
+```bash
+sudo apt install -y \
+  libxkbcommon0 libxkbcommon-x11-0 \
+  libxcb1 libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 \
+  libxcb-randr0 libxcb-render0 libxcb-render-util0 libxcb-shape0 \
+  libxcb-shm0 libxcb-sync1 libxcb-util1 libxcb-xfixes0 libxcb-xinput0 \
+  libxcb-xkb1 libxcb-glx0 \
+  libx11-6 libx11-xcb1 libxext6 libxrender1 libxrandr2 libsm6 libice6 \
+  libgl1 libegl1 libopengl0 \
+  libjpeg8 libwebp7 libdeflate0 libjbig0 liblerc4 libsharpyuv0 \
+  libzstd1 liblzma5 libuuid1 \
+  libstdc++6 libgcc-s1
+```
+
+The install script defaults to `~/.local` as the install prefix; override with `ND2VIEWER_INSTALL_PREFIX=<dir>`. It creates a wrapper script, a `.desktop` entry, and installs the icon so the app appears in the application menu.
+
 ### Build a Windows installer
 
 To produce a Windows installer, build a release tree and package it with CPack:

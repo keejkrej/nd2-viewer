@@ -81,7 +81,40 @@ To produce a macOS archive package, run:
 
 That script assumes a completed release build in `build-macos-release` and writes a DMG into `dist` from the already-deployed `.app` bundle.
 
-On Linux, warm up vcpkg deps first, then build:
+On Linux, first install the system packages that vcpkg needs to build Qt, VTK, ITK, and libCZI. On Ubuntu/Debian:
+
+```bash
+sudo apt install -y \
+  cmake ninja-build pkg-config \
+  zip unzip tar curl git \
+  autoconf autoconf-archive automake libtool \
+  flex bison nasm \
+  libgl1 libgl-dev libegl-dev libopengl-dev libglu1-mesa-dev \
+  libxkbcommon0 libxkbcommon-dev libxkbcommon-x11-0 libxkbcommon-x11-dev \
+  libxcb1 libxcb1-dev libxcb-* libxcb-*0-dev \
+  libx11-dev libx11-xcb-dev libxext-dev libxrender-dev libxi-dev \
+  libxfixes-dev libxv-dev libxrandr-dev libsm-dev \
+  libdbus-1-3 libfontconfig1 libfontconfig1-dev \
+  libfreetype6 libfreetype-dev libharfbuzz0b libharfbuzz-dev \
+  libssl-dev libcurl4-openssl-dev \
+  libtiff-dev \
+  libpulse-dev libasound2-dev \
+  libffi-dev
+```
+
+Why these are needed:
+
+- `cmake`, `ninja-build`, `pkg-config` are the build tools the scripts invoke. (vcpkg also downloads its own CMake for building ports, but the system `cmake`/`ninja` configure the project itself.)
+- `autoconf`, `autoconf-archive`, `automake`, `libtool` are required by vcpkg ports that use the GNU autotools flow (for example `gperf`, which is a transitive dependency of Qt/VTK).
+- `flex`, `bison`, `nasm` are needed by several vcpkg ports (ITK, VTK, ffmpeg).
+- The `libGL`/`libEGL`/`libopengl` and the large `libxcb-*`/`libxkbcommon*`/`libx11*` blocks are the system dependencies vcpkg needs to build Qt's `xcb` platform plugin. `CMakeLists.txt` hard-fails the Linux build if Qt is built without `xcb`.
+- `libfontconfig`/`libfreetype`/`libharfbuzz`/`libdbus` are Qt runtime and build-time dependencies.
+- `libssl-dev` and `libcurl4-openssl-dev` are needed by vcpkg ports that build OpenSSL and curl.
+- `libtiff-dev` is used at link/runtime for the Nikon `liblimfile` shared library; the build also symlinks `libtiff.so.5` for it when only `libtiff.so.6` is present.
+- `libpulse-dev` and `libasound2-dev` are needed to build `qtmultimedia` on Linux.
+- `libffi-dev` is needed by glib/other ports.
+
+Then warm up vcpkg deps and build:
 
 ```bash
 ./scripts/install-vcpkg-deps-linux.sh
@@ -140,32 +173,7 @@ Run `windeployqt` from vcpkg's Qt (`vcpkg_installed\x64-windows\tools\Qt6\bin\wi
 
 ## Notes
 
-- `CMakeLists.txt` copies the ND2 SDK runtime DLLs and the libCZI runtime after build.
-- On Windows, `scripts/build-msvc.ps1` runs `scripts/msvc-windeployqt.ps1` after a successful build so the build tree is directly runnable and packaging reuses that deployed tree.
-- The 3D viewer now uses the VTK/QVTK integration on both Windows and macOS, and the VTK backend is the only supported 3D path.
-- CPack installs the built runtime payload from `build-*/bin`, so package from a release build rather than a debug build.
-- The installer bundles the Microsoft VC++ runtime when available through the active MSVC toolchain.
-- `scripts/build-msvc.ps1` is the intended day-to-day build entrypoint on this machine.
-- `scripts/build-macos.sh` is the intended macOS build entrypoint.
-- `scripts/build-linux.sh` is the Linux build entrypoint.
-- `scripts/package-macos.sh` is the macOS packaging entrypoint.
-- `scripts/package-linux.sh` is the Linux packaging entrypoint.
-- `scripts/package-msvc.ps1` is the release packaging entrypoint.
-- On Windows, the project supports only the MSVC Qt toolchain.
 - The current implementation is read-only and focused on core viewing workflows.
-- The app now treats loop coordinates as the primary reader API for both ND2 and CZI. Frame reads and frame-metadata reads go through coordinate-based access, while sequence indices remain backend details used mainly for status text and diagnostics.
-- The CZI reader now composes standard, sparse, tiled, mosaic, and pyramid CZI planes through `libCZI`, including shared higher pyramid levels when they are selected for normal viewing.
-- CZI phase/view/block loop parsing is not new to `0.1.6`; those dimensions were already exposed through the dynamic loop model before `v0.1.5`.
-- The current CZI reader still does not do ROI-aware virtualized loading; it composes the selected plane or pyramid level into a full frame for viewing.
-- In 3D, CZI pyramid-backed volumes now keep the correct physical XY spacing for the selected pyramid layer, so downsampled pyramid reads do not exaggerate Z thickness.
-- Plane read failures are now reported with loop coordinates when available, for example `Time=51, Z=9, Phase=0`, instead of only a global frame number.
-- Movie export now drives the visible viewer in both 2D and 3D. During export, the app temporarily switches readers into a tolerant policy that substitutes black data for failed ND2/CZI reads instead of aborting immediately.
-- Export-time read substitutions do not show modal read-error popups. Instead, the export continues, the affected frame or slice is rendered black, and a `.warnings.txt` sidecar report is written next to the MP4 when substitutions occurred.
-- Per-channel `Live auto` now uses configurable min/max percentiles instead of raw min/max, which makes it less sensitive to isolated bright artifacts.
-- The histogram tuning dialog previews numeric percentile edits immediately, while dragged threshold lines commit the image preview on mouse release.
-- The integrated `3D` mode is enabled only for files with a usable z-loop and reuses the current shared viewer state.
-- The shared view action now shows `Fit` in 2D and `Reset` in 3D.
-- `Fit` in 2D is a one-shot action and no longer acts like a live auto-fit mode during playback or navigation.
-- The 3D mode supports `Balanced`, `Volume`, and `Detail` render modes and a `Reset` action that restores the default camera angle and refits the occupied volume.
-- The `Balanced`, `Volume`, and `Detail` 3D render modes now share the same vertical orientation, so overlays line up instead of appearing vertically mirrored.
-- Movie export now opens a config dialog first, then prompts for the final save path. The suggested filename includes fixed non-time coordinates plus the chosen `start`, `end`, and `step` range.
+- On Windows, the project supports only the MSVC Qt toolchain.
+- The 3D viewer uses the VTK backend on all platforms; there is no non-VTK 3D path.
+- Build and packaging behavior details for contributors and agents are documented in `AGENTS.md`.

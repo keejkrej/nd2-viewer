@@ -4,24 +4,30 @@
 
 - `nd2-viewer` is a Qt 6 desktop viewer for Nikon ND2 microscopy files.
 - The primary workflow on this machine is Windows with MSVC; **Qt, VTK, ITK, and libCZI are supplied by [vcpkg](https://vcpkg.io/)** via the repo `vcpkg.json` manifest (not a standalone `C:\Qt\...` install).
-- The repo also supports macOS Apple Silicon (and Intel) builds via the same vcpkg manifest plus the Nikon macOS shared SDK.
+- The repo also supports macOS Apple Silicon (and Intel) builds and Linux x86_64/arm64 builds via the same vcpkg manifest plus the Nikon platform shared SDK.
 - On Windows, Nikon's shared ND2 SDK is expected at `C:\Program Files\nd2readsdk-shared`.
-- The 3D viewer is VTK-backed on both Windows and macOS; VTK is required for configure/build on both platforms.
-- The 2D deconvolution tool uses ITK `ITKCommon` and `ITKDeconvolution`; ITK is required for configure/build on both platforms.
+- On macOS, Nikon's shared ND2 SDK is expected at `$HOME/Documents/nd2readsdk-shared-1.7.6.0-Macos-armv8`.
+- On Linux, Nikon's shared ND2 SDK is expected at `$HOME/Documents/nd2readsdk-shared` and must contain `include/Nd2ReadSdk.h` and `lib/libnd2readsdk-shared.so`.
 - The Nikon SDK is not vendored in this repo; install it separately and override `ND2SDK_ROOT` if it is not in the default location.
-- Install vcpkg separately; on Windows this repo expects a normal clone at `%USERPROFILE%\vcpkg` by default. The build scripts locate it via `VCPKG_ROOT`, `%USERPROFILE%\vcpkg`, or `vcpkg` on `PATH` (must resolve to the real tree that contains `scripts/buildsystems/vcpkg.cmake`, not only a shim). They normalize resolved paths because Qt rejects build paths containing symlinks. They run `vcpkg install` for the manifest, then configure with `CMAKE_TOOLCHAIN_FILE` and `-DVCPKG_TARGET_TRIPLET` (`x64-windows` on Windows; `arm64-osx` / `x64-osx` on macOS by default).
-- Advanced: pass `--qt6-dir` and `--vtk-dir` to `build-macos.sh` only if you want to build against a non-vcpkg Qt/VTK install.
+- Install vcpkg separately; on Windows this repo expects a normal clone at `%USERPROFILE%\vcpkg` by default. The build scripts locate it via `VCPKG_ROOT`, `%USERPROFILE%\vcpkg`, or `vcpkg` on `PATH` (must resolve to the real tree that contains `scripts/buildsystems/vcpkg.cmake`, not only a shim). They normalize resolved paths because Qt rejects build paths containing symlinks. They run `vcpkg install` for the manifest, then configure with `CMAKE_TOOLCHAIN_FILE` and `-DVCPKG_TARGET_TRIPLET` (`x64-windows` on Windows; `arm64-osx` / `x64-osx` on macOS; `x64-linux` / `arm64-linux` on Linux by default).
+- The 3D viewer is VTK-backed on all platforms; VTK is required for configure/build.
+- The 2D deconvolution tool uses ITK `ITKCommon` and `ITKDeconvolution`; ITK is required for configure/build.
+- Linux builds require Qt's `xcb` platform plugin. `CMakeLists.txt` hard-fails the configure if Qt was built without xcb. If you hit that error, re-run `./scripts/install-vcpkg-deps-linux.sh` so vcpkg rebuilds qtbase with the Linux xcb features.
+- Advanced: pass `--qt6-dir` and `--vtk-dir` to `build-macos.sh` or `build-linux.sh` only if you want to build against a non-vcpkg Qt/VTK install.
 
 ## Preferred Build And Run Commands
 
 - Warm up vcpkg dependencies (Qt, VTK, ITK, libczi): `.\scripts\install-vcpkg-deps.ps1` (re-run after `vcpkg.json` changes; first run can take a long time while VTK and ITK build)
 - macOS warm-up: `./scripts/install-vcpkg-deps.sh`
-- Day-to-day debug build: `.\scripts\build-msvc.ps1 -Configuration Debug`
-- Run the built app: `.\build-msvc-debug\bin\nd2-viewer.exe` (or your chosen `-BuildDir`)
-- Release packaging entrypoint: `.\scripts\package-msvc.ps1`
-- Portable package instead of installer: `.\scripts\package-msvc.ps1 -Generator ZIP`
+- Linux warm-up: `./scripts/install-vcpkg-deps-linux.sh`
+- Day-to-day debug build (Windows): `.\scripts\build-msvc.ps1 -Configuration Debug`
+- Run the built app (Windows): `.\build-msvc-debug\bin\nd2-viewer.exe` (or your chosen `-BuildDir`)
 - macOS debug build: `./scripts/build-macos.sh --configuration Debug`
+- Linux debug build: `./scripts/build-linux.sh --configuration Debug`
+- Windows release packaging entrypoint: `.\scripts\package-msvc.ps1`
+- Portable package instead of installer: `.\scripts\package-msvc.ps1 -Generator ZIP`
 - macOS packaging entrypoint: `./scripts/package-macos.sh`
+- Linux packaging entrypoint: `./scripts/package-linux.sh`
 
 ## Important Toolchain Note
 
@@ -36,11 +42,13 @@ cmd.exe /c "`"$vs`" -arch=x64 -host_arch=x64 && <your command>"
 
 ## Output Directories
 
-- Debug build tree: `build-msvc-debug`
-- Release build tree: `build-msvc-release`
+- Windows debug build tree: `build-msvc-debug`
+- Windows release build tree: `build-msvc-release`
 - macOS debug build tree: `build-macos-debug`
 - macOS release build tree: `build-macos-release`
-- Built executable: `build-*\bin\nd2-viewer.exe`
+- Linux debug build tree: `build-linux-debug`
+- Linux release build tree: `build-linux-release`
+- Built executable: `build-*\bin\nd2-viewer.exe` (Windows) or `build-*/bin/nd2-viewer` (macOS/Linux)
 - Packaged artifacts: `dist`
 
 ## Packaging Notes
@@ -50,12 +58,17 @@ cmd.exe /c "`"$vs`" -arch=x64 -host_arch=x64 && <your command>"
 - A successful recent package output should now use the `0.1.8` version string, for example `dist\nd2-viewer-0.1.8-win64.exe`.
 - On Windows, the default install prefix is now per-user under `%LOCALAPPDATA%\Programs\nd2-viewer`, not `Program Files`.
 - `scripts/build-msvc.ps1` now runs `windeployqt` after a successful build so the build tree is directly runnable.
-- The Windows deploy/package flow now expects the release payload to contain `icu.dll`, `icuin.dll`, and `icuuc.dll` alongside `Qt6Core.dll`; packaging should fail if any of them are missing.
 - `scripts/build-macos.sh` now runs `macdeployqt` after a successful build so the `.app` bundle is directly runnable.
-- CPack packages the release runtime payload from `build-msvc-release\bin`, not the debug tree.
+- The Windows deploy/package flow now expects the release payload to contain `icu.dll`, `icuin.dll`, and `icuuc.dll` alongside `Qt6Core.dll`; packaging should fail if any of them are missing.
+- CPack packages the release runtime payload from `build-*-release\bin`, not the debug tree.
 - `scripts/package-msvc.ps1` is package-only now. Run `.\scripts\build-msvc.ps1 -Configuration Release` first.
 - `scripts/package-macos.sh` is package-only now. Run `./scripts/build-macos.sh --configuration Release` first.
 - `scripts/package-macos.sh` packages the already-deployed release `.app` bundle into `dist`.
+- `scripts/package-linux.sh` is package-only now. Run `./scripts/build-linux.sh --configuration Release` first.
+- `scripts/package-linux.sh` writes a portable archive into `dist`. The default generator is `TGZ`; use `--generator TXZ` or `--generator ZIP` if needed.
+- `scripts/build-msvc.ps1` is the intended day-to-day build entrypoint on Windows.
+- `scripts/build-macos.sh` is the intended macOS build entrypoint.
+- `scripts/build-linux.sh` is the Linux build entrypoint.
 
 ## Repo Layout
 
@@ -64,7 +77,7 @@ cmd.exe /c "`"$vs`" -arch=x64 -host_arch=x64 && <your command>"
 - `src/ui`
   - Main window, viewport, and channel controls.
 - `scripts`
-  - Windows PowerShell helpers and macOS shell helpers for build, run, and packaging.
+  - Windows PowerShell helpers, macOS shell helpers, and Linux shell helpers for build, run, and packaging.
 
 ## Current Behavior Worth Knowing
 
@@ -73,6 +86,7 @@ cmd.exe /c "`"$vs`" -arch=x64 -host_arch=x64 && <your command>"
 - The app-facing reader API is now coordinate-first for both ND2 and CZI: normal frame reads and frame-metadata reads use loop coordinates, while sequence indices are retained mainly for diagnostics and status text.
 - Spin boxes still commit immediately for precise stepping.
 - The CZI reader now composes standard, sparse, tiled, mosaic, and pyramid planes, and it may choose a shared higher pyramid level for normal viewing when that keeps large documents responsive.
+- The current CZI reader still does not do ROI-aware virtualized loading; it composes the selected plane or pyramid level into a full frame for viewing.
 - CZI `Phase`, `View`, and `Block` dimensions are part of the existing dynamic loop model already present before `v0.1.6`; the `0.1.6` CZI work was about irregular plane composition and pyramid handling, not adding those loops.
 - ND2 and CZI read errors should now be surfaced from the higher-level coordinate read path, so user-visible messages name loop coordinates like `Time=51, Z=9, Phase=0` instead of only a global frame number.
 - Movie export now advances the visible viewer in both 2D and 3D. Export temporarily switches the higher-level read path into a tolerant substitution policy, so failed reads become black frame/slice data for export instead of aborting immediately.
@@ -88,6 +102,7 @@ cmd.exe /c "`"$vs`" -arch=x64 -host_arch=x64 && <your command>"
 - 2D `Fit` is a one-shot action and no longer behaves like a persistent auto-fit mode during playback or frame changes.
 - 3D `Reset` restores the default camera angle and refits the occupied part of the volume.
 - Movie export now uses `start`, `end`, and `step` terminology. The config dialog no longer asks for a path up front; after `Continue`, the save dialog suggests a filename that includes fixed non-time coordinates plus `movie_start..._end..._step...`.
+- `CMakeLists.txt` copies the ND2 SDK runtime libraries and the libCZI runtime after build on all platforms. On Linux it also symlinks `libtiff.so.5` for Nikon's `liblimfile` when only `libtiff.so.6` is present.
 
 ## Validation Expectations
 
@@ -97,7 +112,7 @@ cmd.exe /c "`"$vs`" -arch=x64 -host_arch=x64 && <your command>"
   - build Release
   - run the app manually
   - if relevant, run the package script
-- On this machine, the default validation path is still the MSVC scripts unless the task is specifically about macOS packaging.
+- On this machine, the default validation path is the MSVC scripts unless the task is specifically about macOS or Linux.
 - For 3D viewer work, manually verify:
   - the `3D` mode toggle stays disabled for 2D-only files and enables for ND2/CZI z-stacks
   - sparse, tiled, mosaic, and pyramid CZI planes still open and render instead of failing at load time
@@ -126,6 +141,6 @@ cmd.exe /c "`"$vs`" -arch=x64 -host_arch=x64 && <your command>"
 
 ## Editing Guidance
 
-- Do not edit `build-msvc-debug`, `build-msvc-release`, `build-macos-debug`, `build-macos-release`, or `dist` unless the task is specifically about generated outputs.
+- Do not edit `build-msvc-debug`, `build-msvc-release`, `build-macos-debug`, `build-macos-release`, `build-linux-debug`, `build-linux-release`, or `dist` unless the task is specifically about generated outputs.
 - Prefer changing source under `src` and using the scripts to validate.
-- Keep changes compatible with the Windows/MSVC Qt flow, the macOS Qt/VTK defaults, and the required VTK integration already encoded in `CMakeLists.txt` and the helper scripts.
+- Keep changes compatible with the Windows/MSVC Qt flow, the macOS Qt/VTK defaults, the Linux Qt/VTK defaults, and the required VTK integration already encoded in `CMakeLists.txt` and the helper scripts.

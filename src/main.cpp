@@ -137,7 +137,7 @@ void configureLinuxWidgetApplication(QApplication &app)
     }
 
     QStyleHints *hints = app.styleHints();
-    const auto syncAppearance = [&]() {
+    const auto syncAppearance = [&app, hints]() {
         Qt::ColorScheme scheme = hints->colorScheme();
         if (scheme == Qt::ColorScheme::Unknown) {
             if (const std::optional<Qt::ColorScheme> guess = gnomeDesktopColorSchemeFromGsettings()) {
@@ -153,7 +153,7 @@ void configureLinuxWidgetApplication(QApplication &app)
         }
     };
     syncAppearance();
-    QObject::connect(hints, &QStyleHints::colorSchemeChanged, &app, [&](Qt::ColorScheme) { syncAppearance(); });
+    QObject::connect(hints, &QStyleHints::colorSchemeChanged, &app, [syncAppearance](Qt::ColorScheme) { syncAppearance(); });
 }
 #endif
 

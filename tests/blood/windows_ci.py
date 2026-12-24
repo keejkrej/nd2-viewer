@@ -17,7 +17,8 @@ RUNTIME = (
     "jbig.dll", "liblzma.dll", "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll",
 )
 APPLICATION = {
-    "nd2-viewer.exe", "nd2bridge.dll", "libczi.dll", "turbojpeg.dll", "zstd.dll", "libzstd.dll", "readme.txt",
+    "nd2-viewer.exe", "nd2bridge.dll", "libczi.dll", "turbojpeg.dll", "spng.dll", "libz.dll",
+    "zstd.dll", "libzstd.dll", "readme.txt",
 }
 BUNDLED_DOCS = ("README.txt", "notices/nd2-runtime/NOTICE.txt", "notices/nd2-runtime/CODECS.txt")
 
@@ -82,6 +83,11 @@ def unpack(archive, bundled):
     folder = dest / archive.stem
     if (folder / "notices/nd2-runtime").is_dir() != bundled:
         raise ValueError(f"Runtime notice mismatch in {archive.name}")
+    # The pinned x64-windows TurboJPEG port links to libspng and zlib.
+    for name in ("turbojpeg.dll", "spng.dll", "libz.dll", "notices/libspng/copyright", "notices/zlib/copyright"):
+        path = folder / name
+        if not path.is_file() or not path.stat().st_size:
+            raise ValueError(f"Missing TurboJPEG dependency in {archive.name}: {name}")
     for name in ("notices/libczi/NOTICE.txt", "notices/libczi/LICENSES/LGPL-3.0-or-later.txt"):
         if digest(folder / name) != digest(HERE.parents[1] / name):
             raise ValueError(f"libCZI notice mismatch in {archive.name}: {name}")

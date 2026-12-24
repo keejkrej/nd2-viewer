@@ -35,12 +35,13 @@ foreach ($entry in Get-Content -LiteralPath (Join-Path $build '.windows-runtime'
     $kind, $dll = $Matches[1], $Matches[2]
     if ($runtime.ContainsKey($dll) -or
         ($kind -eq 'bridge' -and $dll -ne 'nd2bridge.dll') -or
-        ($kind -eq 'czi' -and (!$czi -or $dll -notin 'libCZI.dll','turbojpeg.dll','zstd.dll','libzstd.dll'))) {
+        ($kind -eq 'czi' -and (!$czi -or $dll -notin 'libCZI.dll','turbojpeg.dll','spng.dll','libz.dll','zstd.dll','libzstd.dll'))) {
         throw "Unexpected or duplicate runtime '$entry'."
     }
     $runtime[$dll] = $kind
 }
 if ($runtime['nd2bridge.dll'] -ne 'bridge' -or ($czi -and $runtime['libCZI.dll'] -ne 'czi') -or
+    (($runtime['spng.dll'] -eq 'czi') -ne ($runtime['libz.dll'] -eq 'czi')) -or
     ($IncludeNikonRuntime -and ($runtime['nd2readsdk-shared.dll'] -ne 'nikon' -or
                                 $runtime['limfile-shared.dll'] -ne 'nikon'))) {
     throw 'Incomplete Windows runtime manifest. Rebuild before packaging.'
@@ -78,6 +79,14 @@ try {
     if ($czi -and !(Test-Path -LiteralPath (Join-Path $notices 'libczi/copyright') -PathType Leaf) -and
         !(Test-Path -LiteralPath (Join-Path $notices 'libczi/COPYING') -PathType Leaf)) {
         throw 'Missing libCZI notices. Check LIBCZI_ROOT/share/libczi and rebuild.'
+    }
+    if ($runtime['spng.dll'] -eq 'czi') {
+        foreach ($port in 'libspng', 'zlib') {
+            $copyright = Join-Path $notices "$port/copyright"
+            if (!(Test-Path -LiteralPath $copyright -PathType Leaf) -or !(Get-Item -LiteralPath $copyright).Length) {
+                throw "Missing $port notice. Check LIBCZI_ROOT/share/$port and rebuild."
+            }
+        }
     }
     Copy-Item -LiteralPath $notices -Destination $app -Recurse
     if ($czi) {

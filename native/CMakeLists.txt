@@ -140,13 +140,28 @@ if(ND2_WITH_CZI)
   if(APPLE)
     file(GLOB czi_runtime "${czi_dir}/liblibCZI*.dylib")
   elseif(WIN32)
-    # The x64-windows port links the release TurboJPEG and Zstandard DLLs.
-    # A prefix can also contain unrelated runtimes, so never copy its entire bin/.
-    file(GLOB czi_runtime "${czi_dir}/../bin/libCZI.dll")
+    # A prefix can contain unrelated runtimes, so never copy its entire bin/.
+    set(czi_bin "${czi_dir}/../bin")
+    file(GLOB czi_runtime "${czi_bin}/libCZI.dll")
     if(czi_runtime)
-      file(GLOB codecs "${czi_dir}/../bin/turbojpeg.dll" "${czi_dir}/../bin/zstd.dll"
-                       "${czi_dir}/../bin/libzstd.dll")
+      file(GLOB codecs "${czi_bin}/turbojpeg.dll" "${czi_bin}/zstd.dll" "${czi_bin}/libzstd.dll")
       list(APPEND czi_runtime ${codecs})
+      # Pinned TurboJPEG loads libspng, which needs vcpkg's libz.dll (distinct
+      # from Nikon's zlib1.dll). Older TurboJPEG builds can omit PNG support.
+      # Check the DLL name in TurboJPEG itself. Shared prefixes may also
+      # contain unrelated PNG libraries even when TurboJPEG doesn't use them.
+      if(EXISTS "${czi_bin}/turbojpeg.dll")
+        file(STRINGS "${czi_bin}/turbojpeg.dll" turbojpeg_spng
+             REGEX "^[Ss][Pp][Nn][Gg][.][Dd][Ll][Ll]$" LIMIT_COUNT 1 NO_HEX_CONVERSION)
+      endif()
+      if(turbojpeg_spng)
+        foreach(dll IN ITEMS spng.dll libz.dll)
+          if(NOT EXISTS "${czi_bin}/${dll}")
+            message(FATAL_ERROR "Missing TurboJPEG dependency ${dll} in '${czi_bin}'.")
+          endif()
+          list(APPEND czi_runtime "${czi_bin}/${dll}")
+        endforeach()
+      endif()
     endif()
   else()
     file(GLOB czi_runtime "${czi_dir}/liblibCZI.so*")
@@ -184,8 +199,14 @@ if(WIN32)
   install(FILES ${runtimes} DESTINATION .)
   # Distinguish the external SDK from redistributable viewer dependencies.
   set(runtime_manifest "bridge $<TARGET_FILE_NAME:nd2bridge>\n")
+  set(runtime_names nd2bridge.dll)
   foreach(runtime IN LISTS runtimes)
     get_filename_component(name "${runtime}" NAME)
+    string(TOLOWER "${name}" key)
+    if(key IN_LIST runtime_names)
+      message(FATAL_ERROR "Conflicting Windows runtime DLL: ${name}")
+    endif()
+    list(APPEND runtime_names "${key}")
     if(runtime IN_LIST czi_runtime)
       string(APPEND runtime_manifest "czi ${name}\n")
     else()

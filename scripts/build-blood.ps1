@@ -212,7 +212,11 @@ try {
     [void][IO.Directory]::CreateDirectory((Join-Path $stage 'notices'))
     Copy-BuildNotices $compilerDir 'blood' @('LICENSE', 'THIRD-PARTY-NOTICES.md', 'UNICODE-LICENSE.txt')
     if (-not $Nd2Only) {
-        foreach ($port in 'libczi', 'libjpeg-turbo', 'zstd', 'eigen3') {
+        $ports = @('libczi', 'libjpeg-turbo', 'zstd', 'eigen3')
+        if ((Get-Content -LiteralPath $runtimeList) -contains 'czi spng.dll') {
+            $ports += 'libspng', 'zlib'
+        }
+        foreach ($port in $ports) {
             Copy-BuildNotices (Join-Path $cziRoot "share\$port") $port @('copyright', 'COPYING', 'LICENSES', 'THIRD_PARTY_LICENSES.txt')
         }
     }

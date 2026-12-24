@@ -44,6 +44,25 @@ function Invoke-BuildTool([string]$Command, [string[]]$Arguments) {
     if ($LASTEXITCODE -ne 0) { throw "$Command failed with exit code $LASTEXITCODE." }
 }
 
+function Get-BloodIncludePath {
+    # Setting INCLUDE replaces Clang's automatic MSVC and SDK discovery. In
+    # plain PowerShell, obtain the normal x64 paths from a child developer shell.
+    $includes = $env:INCLUDE
+    if (-not $includes) {
+        $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+        if (Test-Path -LiteralPath $vswhere -PathType Leaf) {
+            $dev = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'Common7\Tools\VsDevCmd.bat'
+            if ($dev) {
+                $line = & $env:ComSpec /d /c "call `"$dev`" -no_logo -arch=x64 -host_arch=x64 >nul && set INCLUDE" |
+                    Where-Object { $_ -like 'INCLUDE=*' } | Select-Object -First 1
+                if ($line) { $includes = $line.Substring('INCLUDE='.Length) }
+            }
+        }
+        if (-not $includes) { throw 'Run the build in x64 Developer PowerShell with a Windows SDK installed.' }
+    }
+    return (Join-Path $root 'native\windows\blood-ucrt') + ';' + $includes
+}
+
 function Resolve-BloodCompiler {
     $destination = Join-Path $cache "blood\v$toolchain"
     $installed = Join-Path $destination 'bin\blood.exe'
@@ -131,6 +150,7 @@ $runtimeList = Join-Path $build '.windows-runtime'
 $stage = Join-Path $build ('.stage.' + [guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($stage)
 $originalPath = $env:PATH
+$originalInclude = $env:INCLUDE
 $originalSdk = $env:ND2SDK_ROOT
 $originalToolchain = $env:BLOOD_TOOLCHAIN
 $originalCohort = $env:BLOOD_TEST_COHORT
@@ -171,6 +191,8 @@ try {
     Set-Location -LiteralPath $root
     Invoke-BuildTool $blood @('--version')
     Invoke-BuildTool $blood @('pkg', 'fetch')
+    # Scope the UCRT compatibility header to Blood's native UI compilation.
+    $env:INCLUDE = Get-BloodIncludePath
     if ($Test) {
         Invoke-BuildTool $blood @('check')
         $env:PATH = "$build;$originalPath"
@@ -183,6 +205,7 @@ try {
     if ($Dev) { $arguments += '--dev' }
     $arguments += @('-o', (Join-Path $stage 'nd2-viewer.exe'))
     Invoke-BuildTool $blood $arguments
+    $env:INCLUDE = $originalInclude
 
     $compilerDir = Split-Path -Parent $blood
     if (-not (Test-Path -LiteralPath (Join-Path $compilerDir 'LICENSE'))) { $compilerDir = Split-Path -Parent $compilerDir }
@@ -207,6 +230,7 @@ try {
 } finally {
     Pop-Location
     $env:PATH = $originalPath
+    $env:INCLUDE = $originalInclude
     $env:ND2SDK_ROOT = $originalSdk
     $env:BLOOD_TOOLCHAIN = $originalToolchain
     $env:BLOOD_TEST_COHORT = $originalCohort

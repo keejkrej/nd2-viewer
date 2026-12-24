@@ -4,11 +4,11 @@ Explore Nikon ND2 and Zeiss CZI microscopy data in a native [Blood](https://gith
 
 ## Open a packaged viewer
 
-Check [Releases](https://github.com/keejkrej/nd2-viewer/releases) for available builds. Look for these filenames to open ND2 files with the bundled Nikon reader. No separate SDK installation is needed.
+Look for these ZIPs on [GitHub Releases](https://github.com/keejkrej/nd2-viewer/releases). Both include the Nikon reader, so you can open ND2 files without installing the SDK.
 
 | Platform | Package | How to launch |
 | --- | --- | --- |
-| macOS 15+ on Apple Silicon | `nd2-viewer-0.2.0-macos-arm64.zip` | Extract the ZIP and open `nd2-viewer.app`. The app is ad hoc signed and has no notarization ticket. |
+| macOS 15+ on Apple Silicon | `nd2-viewer-0.2.0-macos-arm64.zip` | Extract the ZIP and open `nd2-viewer.app`. Check the release notes for that download’s signing and notarization status. |
 | Windows 10 or 11 x64 | `nd2-viewer-0.2.0-windows-x64-with-sdk.zip` | Extract the entire ZIP and run `nd2-viewer.exe`. Keep the DLLs beside it. The viewer needs AVX2, Direct3D 12 and the Microsoft Visual C++ x64 Redistributable. |
 
 Choose **Open** and select an ND2 or CZI file. To try a known dataset, see the [public sample guide](tests/blood/README.md).
@@ -137,7 +137,7 @@ For a bundled Windows ZIP, run these commands in x64 PowerShell 7 with the Nikon
 ./scripts/package-blood.ps1 -IncludeNikonRuntime
 ```
 
-Package a complete optimized build. Rebuild after a failed build or a bridge-only build. The macOS and Windows commands above write a versioned ZIP and a matching `.sha256` file in `dist/`. The macOS script also creates `build-blood/nd2-viewer.app`. Bundled runtime credits are in `notices/nd2-runtime/`, under `Contents/Resources/` on macOS. Keep Nikon’s SDK headers and installers outside the repository and packages.
+Package a complete optimized build. Rebuild after a failed build or a bridge-only build. The macOS and Windows commands above write a versioned ZIP and a matching `.sha256` file in `dist/`. On macOS, the local packaging script creates `build-blood/nd2-viewer.app` with an ad hoc signature and skips notarization. Bundled runtime credits are in `notices/nd2-runtime/`, under `Contents/Resources/` on macOS. Keep Nikon’s SDK headers and installers outside the repository and packages.
 
 On Linux, `./scripts/package-blood.sh` creates `build-blood/nd2-viewer-linux-<architecture>.tar.gz`. Nikon’s Linux SDK requires a compatible `libtiff.so.5` on the target system or in the extracted `lib/` directory. The archive excludes the build host’s compatibility symlink.
 

@@ -77,6 +77,14 @@ copy_notice() {
   cp "$source" "$2/$1"
 }
 
+copy_libczi_credits() {
+  if [[ "$czi" == OFF ]]; then return; fi
+  copy_notice libczi/NOTICE.txt "$1" notices
+  # The upstream file contains both license texts. Some package managers
+  # install only COPYING, which includes the LGPL supplement alone.
+  copy_notice libczi/LICENSES/LGPL-3.0-or-later.txt "$1" notices
+}
+
 # Follow the SDK's actual load commands. Copy the needed codecs under their
 # runtime names, never the whole SDK directory or links to the build machine.
 copy_macos_runtime() {
@@ -118,9 +126,10 @@ stage_distribution() {
       exit 1
     fi
     cp -L "$build/lib/$soname" "$libs/"
-    for file in COPYING THIRD_PARTY_LICENSES.txt LICENSES/{BSD-2-Clause,CC0-1.0,LGPL-3.0-or-later,MIT}.txt; do
+    for file in COPYING THIRD_PARTY_LICENSES.txt LICENSES/{BSD-2-Clause,CC0-1.0,MIT}.txt; do
       copy_notice "libczi/$file" "$resources/notices"
     done
+    copy_libczi_credits "$resources/notices"
   fi
   if ! $external_sdk; then
     copy_macos_runtime libnd2readsdk-shared.dylib "$libs"
@@ -187,6 +196,7 @@ if [[ "$(uname -s)" == Linux ]]; then
   # The build host's compatibility symlink points at an absolute libtiff path.
   archive="nd2-viewer-linux-$(uname -m).tar.gz"
   cp -R "$build/notices" "$stage/"
+  copy_libczi_credits "$stage/notices"
   copy_notice nd2-runtime/NOTICE.txt "$stage/notices" notices
   tar -C "$build" --exclude=lib/libtiff.so.5 -czf "$stage/$archive" nd2-viewer lib -C "$stage" notices
   mv "$stage/$archive" "$build/$archive"
@@ -207,6 +217,7 @@ if [[ "$configuration" == Release ]]; then
 else
   cp -R "$build/lib" "$contents/Frameworks"
   cp -R "$build/notices" "$contents/Resources/"
+  copy_libczi_credits "$contents/Resources/notices"
 fi
 if ! $external_sdk; then
   copy_notice nd2-runtime/NOTICE.txt "$contents/Resources/notices" notices

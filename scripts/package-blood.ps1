@@ -50,6 +50,17 @@ $output = [IO.Directory]::CreateDirectory($ExecutionContext.SessionState.Path.Ge
 $stage = Join-Path $output.FullName ".package-$([guid]::NewGuid())"
 $app = Join-Path $stage $name
 $cleanup = $true
+
+function Copy-ProjectNotice([string]$File) {
+    $source = Join-Path $PSScriptRoot "../notices/$File"
+    if (!(Test-Path -LiteralPath $source -PathType Leaf) -or !(Get-Item -LiteralPath $source).Length) {
+        throw "Missing project notice '$File'."
+    }
+    $target = Join-Path $app "notices/$File"
+    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
+    Copy-Item -LiteralPath $source -Destination $target
+}
+
 try {
     $null = [IO.Directory]::CreateDirectory($app)
     Copy-Item -LiteralPath (Join-Path $build 'nd2-viewer.exe') -Destination $app
@@ -69,16 +80,15 @@ try {
         throw 'Missing libCZI notices. Check LIBCZI_ROOT/share/libczi and rebuild.'
     }
     Copy-Item -LiteralPath $notices -Destination $app -Recurse
+    if ($czi) {
+        # vcpkg's copyright includes COPYING, but omits the full GPLv3.
+        Copy-ProjectNotice 'libczi/NOTICE.txt'
+        Copy-ProjectNotice 'libczi/LICENSES/LGPL-3.0-or-later.txt'
+    }
 
     $sdk = if ($IncludeNikonRuntime) {
-        $credits = [IO.Directory]::CreateDirectory((Join-Path $app 'notices/nd2-runtime'))
-        foreach ($file in 'NOTICE.txt', 'CODECS.txt') {
-            $source = Join-Path $PSScriptRoot "../notices/nd2-runtime/$file"
-            if (!(Test-Path -LiteralPath $source -PathType Leaf) -or !(Get-Item -LiteralPath $source).Length) {
-                throw "Missing Nikon runtime notice '$file'."
-            }
-            Copy-Item -LiteralPath $source -Destination $credits.FullName
-        }
+        Copy-ProjectNotice 'nd2-runtime/NOTICE.txt'
+        Copy-ProjectNotice 'nd2-runtime/CODECS.txt'
         'This local package includes the Nikon runtime. Check redistribution rights before sharing it.'
     } else {
         'For ND2 images, install the x64 Nikon shared SDK in %ProgramFiles%\nd2readsdk-shared or set ND2SDK_ROOT to its installation directory containing bin\nd2readsdk-shared.dll.'

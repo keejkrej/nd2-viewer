@@ -82,6 +82,9 @@ def unpack(archive, bundled):
     folder = dest / archive.stem
     if (folder / "notices/nd2-runtime").is_dir() != bundled:
         raise ValueError(f"Runtime notice mismatch in {archive.name}")
+    for name in ("notices/libczi/NOTICE.txt", "notices/libczi/LICENSES/LGPL-3.0-or-later.txt"):
+        if digest(folder / name) != digest(HERE.parents[1] / name):
+            raise ValueError(f"libCZI notice mismatch in {archive.name}: {name}")
     if bundled:
         for dll in RUNTIME:
             if digest(folder / dll) != digest(Path(os.environ["ND2SDK_ROOT"]) / dll):

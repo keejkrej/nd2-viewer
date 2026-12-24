@@ -1,6 +1,7 @@
-"""Run python3 tests/blood/reader_cases.py after the default Blood build on macOS or Linux."""
+"""Check generated CZI edge cases after building the viewer with libCZI."""
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -9,14 +10,15 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 BUILD = HERE.parents[1] / "build-blood"
-APP = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else BUILD / "nd2-viewer"
+APP = (Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else
+       BUILD / ("nd2-viewer.exe" if os.name == "nt" else "nd2-viewer"))
 
 
 def inspect(path, selection=None, error=None, **expected):
     args = [APP, "--inspect", path]
     if selection:
         args.extend(["--coords", selection])
-    result = subprocess.run(args, capture_output=True, text=True, timeout=30)
+    result = subprocess.run(args, capture_output=True, encoding="utf-8", timeout=30)
     if error:
         assert result.returncode == 1 and error in result.stderr, result
         return
@@ -26,19 +28,29 @@ def inspect(path, selection=None, error=None, **expected):
         assert report[key] == value, (path, selection, key, report[key], value)
 
 
+def generate_fixtures(work):
+    # Reuse the bridge toolchain, including the Visual Studio target architecture.
+    cache = (BUILD / "native/CMakeCache.txt").read_text(encoding="utf-8")
+    settings = dict(re.findall(r"^(\w+):[^=\n]+=(.+)$", cache, re.M))
+    prefix = settings["LIBCZI_ROOT"]
+    configure = ["cmake", "-S", HERE, "-B", work, "-G", settings["CMAKE_GENERATOR"],
+                 "-DCMAKE_BUILD_TYPE=Release", f"-DLIBCZI_ROOT:PATH={prefix}"]
+    for key, flag in [("CMAKE_GENERATOR_PLATFORM", "-A"), ("CMAKE_GENERATOR_TOOLSET", "-T")]:
+        if key in settings:
+            configure.extend([flag, settings[key]])
+    if "CMAKE_CXX_COMPILER" in settings:
+        configure.append("-DCMAKE_CXX_COMPILER=" + settings["CMAKE_CXX_COMPILER"])
+    subprocess.run(configure, check=True)
+    # Make libCZI and its codecs available only to the writer. The app must
+    # locate its own DLLs independently, including when testing a packaged build.
+    env = os.environ.copy()
+    if os.name == "nt":
+        env["PATH"] = str(Path(prefix) / "bin") + os.pathsep + env.get("PATH", "")
+    subprocess.run(["cmake", "--build", work, "--config", "Release"], check=True, env=env)
+
+
 def run(work):
-    # Reuse the same compiler and libCZI prefix as the native reader.
-    cache = (BUILD / "native/CMakeCache.txt").read_text()
-    paths = dict(re.findall(r"^(LIBCZI_ROOT|CMAKE_CXX_COMPILER):[^=]+=(.+)$", cache, re.M))
-    prefix = Path(paths["LIBCZI_ROOT"])
-    lib = next(p for p in [prefix / "lib", prefix / "lib64"] if any(p.glob("liblibCZI.*")))
-    writer = work / "writer"
-    subprocess.run([
-        paths["CMAKE_CXX_COMPILER"], "-std=c++17", HERE / "reader_fixtures.cpp",
-        "-isystem", prefix / "include/libCZI", "-L", lib, "-llibCZI",
-        "-Wl,-rpath," + str(lib), "-o", writer,
-    ], check=True)
-    subprocess.run([writer], cwd=work, check=True)
+    generate_fixtures(work)
     for z in [0, 1]:
         inspect(work / "shared.czi", str(z), width=1024, height=4, pyramid_scale=2,
                 dx=0.5, dy=1, dz=2, min=200+z, max=200+z)
@@ -52,7 +64,7 @@ def run(work):
     inspect(work / "interior-gap.czi", width=2048, height=8, dx=0.25, dy=0.5, dz=2, min=77, max=77)
     # The first real acquisition is not at the Cartesian origin. Missing
     # channels stay black, while a missing plane must be reported by coordinate.
-    sparse = work / "sparse.czi"
+    sparse = (work / "sparse.czi").rename(work / "sparse β.czi")
     inspect(sparse, coords=[0, 1], min=0, max=323, sum=323*16)
     inspect(sparse, "1,0", min=0, max=412, sum=412*16)
     inspect(sparse, "0,0", error="Z=0, Time=0")

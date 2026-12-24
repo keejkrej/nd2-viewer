@@ -236,7 +236,8 @@ test "optional public ND2 transport follows accepted volumes and releases its sp
         let height = s.canvas_h
         assert !has_transport(s) && height == 620.0 - HEADER_HEIGHT - TOOLBAR_HEIGHT - STATUS_HEIGHT
         let .Some(samples) = std.sys.Env.var_non_empty("ND2_TEST_SAMPLES") else { return }
-        let volume = Launch { path: std.path.join(samples, "dims_z5t3c2y32x32.nd2"), coords: [2, 1], is_3d: true }
+        let path = std.path.join_in(std.path.host_flavor(), samples, "dims_z5t3c2y32x32.nd2")
+        let volume = Launch { path, coords: [2, 1], is_3d: true }
         let job = initial_request(volume, s.canvas_w, height)
         accept_selection(mut s, prepare_selection(move job)?)
         assert s.is_3d && !s.render && has_transport(s) && s.canvas_h == height - TRANSPORT_HEIGHT
@@ -253,7 +254,7 @@ test "optional public ND2 transport follows accepted volumes and releases its sp
         let .Some(second) = std.mem.replace(mut s.request, .None) else { assert false; return }
         accept_selection(mut s, prepare_selection(move second)?)
         s.time_focused = true
-        request_open(mut s, std.path.join(samples, "dims_c1y32x32.nd2"))
+        request_open(mut s, std.path.join_in(std.path.host_flavor(), samples, "dims_c1y32x32.nd2"))
         let .Some(still) = std.mem.replace(mut s.request, .None) else { assert false; return }
         accept_selection(mut s, prepare_selection(move still)?)
         assert !has_transport(s) && !s.time_focused && s.elapsed.is_empty() && !s.playing
@@ -320,7 +321,7 @@ test "optional public ND2 transport and Z editors release native focus only afte
         assert s.open_picker && w.rect_of(time).is_none() && w.rect_of(z).is_none()
         s.open_picker = false
         let .Some(samples) = std.sys.Env.var_non_empty("ND2_TEST_SAMPLES") else { return }
-        let path = std.path.join(samples, "dims_z5t3c2y32x32.nd2")
+        let path = std.path.join_in(std.path.host_flavor(), samples, "dims_z5t3c2y32x32.nd2")
         defer { if s.doc.handle != 0 { close_document(s.doc) } }
         request_open(mut s, path)
         let .Some(first) = std.mem.replace(mut s.request, .None) else { assert false; return }

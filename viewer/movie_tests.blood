@@ -22,7 +22,7 @@ test "optional FFmpeg integration preserves existing movies, closes pipes and re
         defer close_encoder(move encoder)
         let directory = std.r#test.TempDir.with_prefix("nd2-export-")?
         defer std.r#test.TempDir.close_quiet(move directory)
-        let path = std.path.join(directory.path(), "original.mp4")
+        let path = directory.join("original.mp4")?
         std.sys.write_text(path, "original")?
         assert (try validate_output(path, path)).is_err()
         let settings = MovieSettings { end: 3 }
@@ -40,7 +40,7 @@ test "optional FFmpeg integration preserves existing movies, closes pipes and re
             push_movie(mut encoder, rgba)?
         }
         let report = finish_movie(mut encoder, ["Time=0, Z=3 unreadable"])?
-        assert report == std.path.join(directory.path(), "original.warnings.txt")
+        assert report == directory.join("original.warnings.txt")?
         assert std.sys.Fs.read_text(report)?.contains("Time=0, Z=3 unreadable")
         let bytes = std.sys.Fs.read(path)?
         let old_report = std.sys.Fs.read_text(report)?

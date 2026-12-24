@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Sourced by build-blood.sh. Downloads and builds stay in the user's cache.
 # The compiler version must match the toolchain and lock in package.blood.
-version=0.0.20
+version=0.0.22
 if [[ "$(uname -s)" == Darwin ]]; then
   cache="${ND2_VIEWER_CACHE:-$HOME/Library/Caches/nd2-viewer}"
 else
@@ -18,15 +18,27 @@ download_checked() {
 }
 
 install_blood() (
-  local work
+  local work platform archive release
+  case "$(uname -sm)" in
+    "Darwin arm64") platform=macos-arm64 ;;
+    "Linux x86_64") platform=linux-x86_64 ;;
+    "Linux aarch64"|"Linux arm64") platform=linux-arm64 ;;
+    *) echo "No prebuilt Blood compiler for $(uname -sm). Set BLOOD_BIN." >&2; exit 1 ;;
+  esac
   mkdir -p "$cache"
   work="$(mktemp -d "$cache/setup.XXXXXX")"
   trap 'rm -rf "$work"' EXIT
-  # Upstream's installer validates the release archive against SHA256SUMS
-  # and inspects the archive paths before installing the compiler.
+  # Pin both the installer and release checksums. The installer verifies the
+  # archive against these checksums and inspects its paths before extraction.
   download_checked "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.sh" \
-    "$work/install.sh" 2e2c0e901fda87443130bc45e69678974c581a466e645b441b3dc0d0dfe44ab8
-  sh "$work/install.sh" --version "$version" --root "$cache/blood" --repo anomalyco/blood
+    "$work/install.sh" 1ea6e84a721766502bac2cdcb22c96eb5157e161f321ef13d95f656d68ffc6cd
+  release="https://github.com/anomalyco/blood/releases/download/v$version"
+  archive="blood-$version-$platform.tar.gz"
+  download_checked "$release/SHA256SUMS.txt" "$work/SHA256SUMS.txt" \
+    2f390491c65fba7e82cec9e2d680a1e6ef62ddf54d19ce5fdf1f4ad56272b083
+  curl --proto '=https' --tlsv1.2 -fsSL --retry 3 "$release/$archive" -o "$work/$archive"
+  sh "$work/install.sh" --version "$version" --root "$cache/blood" --repo anomalyco/blood \
+    --archive "$work/$archive" --checksums "$work/SHA256SUMS.txt"
 )
 
 resolve_blood() {

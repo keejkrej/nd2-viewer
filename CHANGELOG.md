@@ -4,7 +4,19 @@ All notable changes to `nd2-viewer` are documented in this file.
 
 ## [Unreleased]
 
-- Blood is now the only desktop viewer. The standalone metadata query tool remains available as an optional native build target.
+## [0.2.0] - 2026-12-24
+
+### Changed
+- Replaced the Qt desktop app with a [Blood viewer](README.md) for ND2 and CZI. The charcoal interface keeps the image canvas black and preserves channel colors. Keyboard focus stays visible without leaving a blue outline after a mouse click.
+- Rebuilt 3D viewing with calibrated CPU volume rendering and separate 2D and 3D display settings.
+- Simplified export to **PNG**, **TIFF**, **ZIP** and **MP4**. ZIP includes the rendered image and one full-depth TIFF per channel. **ROI** stays disabled until a region is drawn.
+
+### Added
+- Added packaging for an Apple Silicon app and a portable Windows x64 ZIP with the Nikon runtime. The viewer loads the reader on demand, so CZI files can open independently of the Nikon SDK.
+- Added [public ND2 and CZI sample checks](tests/blood/README.md), JSON plane inspection and offscreen PNG capture.
+
+### Removed
+- This release focuses on viewing and export. It excludes segmentation and deconvolution. For the previous Qt viewer with deconvolution, see [v0.1.8](https://github.com/keejkrej/nd2-viewer/releases/tag/v0.1.8). The [metadata query tool](README.md#raw-metadata) remains an optional native build target.
 
 ## [0.1.8] - 2026-05-09
 

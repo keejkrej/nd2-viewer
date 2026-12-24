@@ -90,7 +90,7 @@ test "export stays on Full until an in-bounds 2D region is available" {
 
 test "ZIP picker suggests a cropped archive and manual saves touch only the archive" {
     provide { std.sys.Host, ui.desktop.Host.Memory } {
-        let dir = std.r#test.TempDir.with_prefix("nd2-frames-")?
+        let dir = std.r#test.TempDir.with_prefix("nd2.frames β-")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let s = tool_fixture()
         s.path = dir.join("source.nd2")?
@@ -103,11 +103,12 @@ test "ZIP picker suggests a cropped archive and manual saves touch only the arch
         choose_export(mut s)?
         let saves = ui.desktop.MemoryDesktopCtrl.save_calls()
         assert saves.len() == 1 && saves[0].allowed_extensions == ["zip"]
-        assert saves[0].default_name == .Some("source_Time6_Z3_roi_x1_y0_w2_h2.zip")
+        let suggestion = "source_Time6_Z3_roi_x1_y0_w2_h2.zip"
+        assert saves[0].directory == .Some(dir.path()) && saves[0].default_name == .Some(suggestion.clone())
         assert s.tools.path.is_empty() && s.tools.task == .Idle
         ui.desktop.MemoryDesktopCtrl.set_next_error(.Some(.Unsupported))
         choose_export(mut s)?
-        assert s.tools.destination == .Manual && s.tools.path.ends_with(".zip")
+        assert s.tools.destination == .Manual && s.tools.path == dir.join(suggestion)?
         tool_message(mut s, .Edit(.Path, dir.join("bundle.png")?))
         assert (try check_destination(mut s)).is_err()
         tool_message(mut s, .Edit(.Path, dir.join("bundle")?))
@@ -162,13 +163,13 @@ test "replacing a movie asks about the existing substitution report" {
         let dir = std.r#test.TempDir.with_prefix("nd2-reports-")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let s = tool_fixture()
-        s.path = std.path.join(dir.path(), "source.nd2")
+        s.path = dir.join("source.nd2")?
         std.sys.write_text(s.path, "source")?
-        let report = std.path.join(dir.path(), "clip.warnings.txt")
+        let report = dir.join("clip.warnings.txt")?
         std.sys.write_text(report, "old report")?
         tool_message(mut s, .Export)
         tool_message(mut s, .Page(.Movie))
-        s.tools.path = std.path.join(dir.path(), "clip.mp4")
+        s.tools.path = dir.join("clip.mp4")?
         assert !check_destination(mut s)?
         assert s.tools.destination == .Confirm && s.tools.conflicts == [report.clone()]
         tool_message(mut s, .Cancel)
@@ -181,7 +182,7 @@ test "the picker and manual path guard the open document and derived outputs" {
         let dir = std.r#test.TempDir.with_prefix("nd2-original-")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let s = tool_fixture()
-        s.path = std.path.join(dir.path(), "source.nd2")
+        s.path = dir.join("source.nd2")?
         std.sys.write_text(s.path, "source")?
         for page in [ToolPage.Png, ToolPage.Tiff, ToolPage.Bundle, ToolPage.Movie] {
             tool_message(mut s, .Export)
@@ -192,16 +193,19 @@ test "the picker and manual path guard the open document and derived outputs" {
             s.tools.destination = .Manual
             assert (try check_destination(mut s)).is_err()
             let name = "${page == .Bundle}-${file_suffix(page)}"
-            s.tools.path = std.path.join(dir.path(), "$name.${file_suffix(page)}")
+            s.tools.path = dir.join("$name.${file_suffix(page)}")?
             let output = if page == .Tiff {
                 tiff_paths(s.tools.path, s.doc.info)[0].clone()
             } else { s.tools.path.clone() }
-            // Both alias types retain the expected filename extension.
-            std.sys.Fs.symlink(s.path, output)?
-            assert (try check_destination(mut s)).is_err()
+            // Windows can require Developer Mode for symbolic links. Hard links
+            // must still exercise both picker and manual paths on every host.
+            if std.r#test.try_make_file_link(output, s.path)? {
+                assert (try check_destination(mut s)).is_err()
+                s.tools.destination = .Setup
+                assert (try check_destination(mut s)).is_err()
+                std.sys.Fs.remove(output)?
+            }
             s.tools.destination = .Setup
-            assert (try check_destination(mut s)).is_err()
-            std.sys.Fs.remove(output)?
             std.os.link(s.path, output)?
             assert (try check_destination(mut s)).is_err()
             s.tools.destination = .Manual
@@ -323,7 +327,7 @@ test "3D exports refine the latest viewport after a resize during setup" {
         s.texture = prepare_volume(s.volume, s.volume_channels)
         for page in [ToolPage.Png, ToolPage.Movie] {
             if page == .Movie && std.sys.Env.var("ND2_TEST_FFMPEG") != .Some("1") { break }
-            let path = std.path.join(dir.path(), "resized.${file_suffix(page)}")
+            let path = dir.join("resized.${file_suffix(page)}")?
             ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(path.clone()))
             tool_message(mut s, .Export)
             tool_message(mut s, .Page(page))
@@ -365,7 +369,7 @@ test "optional public ND2 export advances 2D and 3D and restores on every exit" 
         assert check.tools.active && !tool_pending(check.tools) && !check.tools.movie_active
         if std.sys.Env.var("ND2_TEST_FFMPEG") != .Some("1") { return }
         let .Some(samples) = std.sys.Env.var_non_empty("ND2_TEST_SAMPLES") else { return }
-        let source = std.path.join(samples, "dims_z5t3c2y32x32.nd2")
+        let source = std.path.join_in(std.path.host_flavor(), samples, "dims_z5t3c2y32x32.nd2")
         let dir = std.r#test.TempDir.with_prefix("nd2-panels-")?
         defer std.r#test.TempDir.close_quiet(move dir)
         for is_3d in [false, true] {
@@ -381,8 +385,8 @@ test "optional public ND2 export advances 2D and 3D and restores on every exit" 
             let camera = s.camera
             let mode = if is_3d { "3d" } else { "2d" }
             for scenario in ["success", "cancel", "failure", "substitute"] {
-                let path = std.path.join(dir.path(), "$mode-$scenario.mp4")
-                let report = std.path.with_extension(path, "warnings.txt")?
+                let path = dir.join("$mode-$scenario.mp4")?
+                let report = dir.join("$mode-$scenario.warnings.txt")?
                 if scenario == "success" { std.sys.write_text(report, "old warning")? }
                 ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(path.clone()))
                 s.roi = Roi { x: 1, y: 2, width: 21, height: 17 }

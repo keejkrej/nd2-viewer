@@ -135,7 +135,7 @@ priv fn export_config(s: State, mut v: ui.View<Msg>) -> bool {
     region_picker(s, mut v)
     let info = s.doc.info
     let reduced = info.pyramid_scale > 1
-    let raw_czi = (t.page == .Tiff || t.page == .Bundle) && std.text.eq_ignore_ascii_case(std.path.extension(s.path) ?? "", "czi")
+    let raw_czi = (t.page == .Tiff || t.page == .Bundle) && std.text.eq_ignore_ascii_case(file_extension(s.path), "czi")
     if reduced || raw_czi {
         let scale = if reduced { "${info.pyramid_scale}× downsampled" } else { "Full resolution" }
         v.row("layer", ui.Box { gap: GAP_M, align: .Center }) { mut v =>

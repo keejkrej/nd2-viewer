@@ -32,15 +32,16 @@ priv fn output_state(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fai
 
 priv fn begin_export(paths: Vec<str>) -> ExportBatch needs { std.sys.Fs } fails { ProcessingError } {
     if paths.is_empty() { fail ProcessingError { message: "Choose an export format." } }
-    let parent = std.path.parent(paths[0]) ?? "."
+    let flavor = std.path.host_flavor()
+    let parent = file_directory(paths[0])
     let (pid, nonce) = std.sys.Fs.temp_seed(paths[0])
-    let directory = std.path.join(parent, ".nd2-export-${pid}-${nonce}")
+    let directory = std.path.join_in(flavor, parent, ".nd2-export-${pid}-${nonce}")
     let files = Vec.with_capacity<ExportFile>(paths.len())
     for i in 0..paths.len() {
         files.push(ExportFile {
             path: paths[i].clone(), before: output_state(paths[i])?,
-            staged: std.path.join(directory, "new-$i"),
-            backup: std.path.join(directory, "original-$i"),
+            staged: std.path.join_in(flavor, directory, "new-$i"),
+            backup: std.path.join_in(flavor, directory, "original-$i"),
         })
     }
     std.sys.Fs.create_dir_mode(directory, 448) catch {

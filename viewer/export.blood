@@ -8,7 +8,7 @@ priv fn write_image(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Process
 
 priv fn encode_png(path: str, rgba: Vec<u8>, width: u64, height: u64, roi: Roi)
     -> Vec<u8> fails { ProcessingError } {
-    if !std.text.eq_ignore_ascii_case(std.path.extension(path) ?? "", "png") {
+    if !std.text.eq_ignore_ascii_case(file_extension(path), "png") {
         fail ProcessingError { message: "Choose a PNG file." }
     }
     let r = bounded_roi(width, height, roi)?
@@ -126,8 +126,8 @@ priv fn device_stem(name: str) -> bool {
 
 // ZIP members are flat, even if a destination chosen on Unix contains a
 // Windows separator or drive prefix. Leave room for the channel suffix.
-priv fn zip_preview_name(path: str) -> str {
-    let leaf = std.path.file_name(path) ?? ""
+priv fn zip_preview_name(path: str, flavor: std.path.PathFlavor = std.path.host_flavor()) -> str {
+    let leaf = std.path.file_name_in(flavor, path) ?? ""
     let stem = std.path.with_extension(leaf, "") ?? ""
     let name = ""
     for c in stem.chars() {
@@ -147,7 +147,7 @@ priv fn zip_preview_name(path: str) -> str {
 
 priv fn encode_zip(path: str, info: Info, frame: Frame, rgba: Vec<u8>, width: u64, height: u64, roi: Roi)
     -> Vec<u8> fails { ProcessingError } {
-    if !std.text.eq_ignore_ascii_case(std.path.extension(path) ?? "", "zip") {
+    if !std.text.eq_ignore_ascii_case(file_extension(path), "zip") {
         fail ProcessingError { message: "Choose a ZIP file." }
     }
     let preview = zip_preview_name(path)

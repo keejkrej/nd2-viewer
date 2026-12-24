@@ -1,0 +1,81 @@
+ND2 runtime dependencies on macOS and Windows
+============================================
+
+JPEG
+----
+
+This software is based in part on the work of the Independent JPEG Group.
+
+macOS uses IJG libjpeg (libjpeg.9.dylib).
+Copyright (C) 2022, Thomas G. Lane, Guido Vollbeding
+https://www.ijg.org/
+
+Windows uses libjpeg-turbo (jpeg8.dll).
+Copyright (C) 1991-2023 The libjpeg-turbo Project and many others
+https://github.com/libjpeg-turbo/libjpeg-turbo/blob/2.1.5/LICENSE.md
+
+libtiff
+-------
+
+Copyright (c) 1988-1997 Sam Leffler
+Copyright (c) 1991-1997 Silicon Graphics, Inc.
+
+Permission to use, copy, modify, distribute, and sell this software and
+its documentation for any purpose is hereby granted without fee, provided
+that (i) the above copyright notices and this permission notice appear in
+all copies of the software and related documentation, and (ii) the names of
+Sam Leffler and Silicon Graphics may not be used in any advertising or
+publicity relating to the software without the specific, prior written
+permission of Sam Leffler and Silicon Graphics.
+
+THE SOFTWARE IS PROVIDED "AS-IS" AND WITHOUT WARRANTY OF ANY KIND,
+EXPRESS, IMPLIED OR OTHERWISE, INCLUDING WITHOUT LIMITATION, ANY
+WARRANTY OF MERCHANTABILITY OR FITNESS FOR A PARTICULAR PURPOSE.
+
+IN NO EVENT SHALL SAM LEFFLER OR SILICON GRAPHICS BE LIABLE FOR
+ANY SPECIAL, INCIDENTAL, INDIRECT OR CONSEQUENTIAL DAMAGES OF ANY KIND,
+OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
+WHETHER OR NOT ADVISED OF THE POSSIBILITY OF DAMAGE, AND ON ANY THEORY OF
+LIABILITY, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE
+OF THIS SOFTWARE.
+
+zlib
+----
+
+Copyright (C) 1995-2022 Jean-loup Gailly and Mark Adler
+
+This software is provided 'as-is', without any express or implied
+warranty.  In no event will the authors be held liable for any damages
+arising from the use of this software.
+
+Permission is granted to anyone to use this software for any purpose,
+including commercial applications, and to alter it and redistribute it
+freely, subject to the following restrictions:
+
+1. The origin of this software must not be misrepresented; you must not
+   claim that you wrote the original software. If you use this software
+   in a product, an acknowledgment in the product documentation would be
+   appreciated but is not required.
+2. Altered source versions must be plainly marked as such, and must not be
+   misrepresented as being the original software.
+3. This notice may not be removed or altered from any source distribution.
+
+liblzma
+-------
+
+This software includes code from XZ Utils <https://tukaani.org/xz/>.
+Lasse Collin developed liblzma using Igor Pavlov's LZMA SDK.
+https://github.com/tukaani-project/xz/blob/v5.4.2/COPYING
+
+JBIG-KIT
+--------
+
+JBIG-KIT 1.6 by Markus Kuhn
+https://www.cl.cam.ac.uk/~mgk25/jbigkit/
+https://www.cl.cam.ac.uk/~mgk25/jbigkit/download/jbigkit-1.6.tar.gz
+
+Microsoft Visual C++ runtime (Windows)
+--------------------------------------
+
+msvcp140.dll, vcruntime140.dll and vcruntime140_1.dll
+© Microsoft Corporation. All rights reserved.

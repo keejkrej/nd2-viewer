@@ -57,7 +57,7 @@ test "optional public ND2 crop matches both raw SDK channel sums" {
     provide { std.sys.Host, Reader } {
         let samples = std.sys.Env.var("ND2_TEST_SAMPLES") ?? ""
         if samples.is_empty() { return }
-        let doc = open_document(std.path.join(samples, "dims_p4z5t3c2y32x32.nd2"))?
+        let doc = open_document(std.path.join_in(std.path.host_flavor(), samples, "dims_p4z5t3c2y32x32.nd2"))?
         defer close_document(doc)
         let frame = read_frame(doc, doc.info.first)?
         let roi = Roi { x: 3, y: 4, width: 27, height: 26 }
@@ -103,6 +103,22 @@ test "ZIP export never publishes a partial archive or overwrites its loose sibli
     }
 }
 
+test "Windows export paths keep the selected directory out of ZIP members" {
+    let path = r"D:\private.v2\Δ images\Series γ.1.ZIP"
+    assert file_directory(path, .Windows) == r"D:\private.v2\Δ images"
+    assert file_extension(path, .Windows) == "ZIP"
+    assert file_extension(r"D:\private.v2\Δ images\Series γ", .Windows) == ""
+    assert file_directory(r"D:\frame.png", .Windows) == "D:\\"
+    assert file_directory(r"\\server\share\frame.png", .Windows) == "\\\\server\\share\\"
+    assert file_directory("frame.png", .Windows) == "."
+    let preview = zip_preview_name(path, .Windows)
+    assert preview == "Series γ.1.png"
+    assert tiff_paths(preview, Info { channels: [ChannelInfo {}] }) == ["Series γ.1_C1.tif"]
+    assert zip_preview_name(r"\\server\share/private\CON.zip", .Windows) == "_CON.png"
+    assert zip_preview_name(r"C:\some folder/scan.zip", .Windows) == "scan.png"
+    assert zip_preview_name(r"/tmp/left\right.zip", .Posix) == "left_right.png"
+}
+
 test "ZIP paths stay flat and preserve ordinary UTF-8 archive names" {
     assert zip_preview_name("/tmp/acquisition 1.β.zip") == "acquisition 1.β.png"
     assert zip_preview_name("...zip") == "frame.png"
@@ -131,6 +147,11 @@ test "a failed last rename restores every overwritten file and removes newly ins
         std.sys.write_text(c, "last original")?
         let batch = begin_export([a.clone(), b.clone(), c.clone()])?
         defer discard_export(batch)
+        assert file_directory(batch.directory) == dir.path()
+        for file in batch.files {
+            assert file_directory(file.staged) == batch.directory
+            assert file_directory(file.backup) == batch.directory
+        }
         std.sys.write_text(batch.files[0].staged, "first replacement")?
         std.sys.write_text(batch.files[1].staged, "new")?
         // The third staged file has disappeared by the time we publish it.

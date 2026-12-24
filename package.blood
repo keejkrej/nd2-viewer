@@ -1,7 +1,7 @@
 Package {
     name: "viewer"
-    version: "0.1.8"
-    toolchain: "0.0.20"
+    version: "0.2.0"
+    toolchain: "0.0.22"
     entry: "viewer.main"
     src: "viewer"
     deps: [
@@ -15,6 +15,5 @@ Package {
         symbols: ["nv_*"]
         common: Link { libs: ["nd2bridge"], lib_dirs: ["build-blood/lib"] }
         macos: Link { ld_flags: ["-Wl,-rpath,@executable_path/lib", "-Wl,-rpath,@executable_path/../Frameworks"] }
-        linux: Link { ld_flags: [r"-Wl,-rpath,$ORIGIN/lib"] }
     }
 }

@@ -54,11 +54,12 @@ priv fn inspect(opts: Launch) -> u8 needs { Reader, std.sys.Stdio } {
 // the GPU was working stays untouched, even if it is a link to the input.
 priv fn capture_window(sh: ui.Window, path: str) -> bool needs { ui.WindowHost, std.sys.Fs } {
     let (pid, nonce) = std.sys.Fs.temp_seed(path)
-    let parent = std.path.parent(path) ?? "."
-    let directory = std.path.join(parent, ".nd2-capture-$pid-$nonce")
+    let flavor = std.path.host_flavor()
+    let parent = file_directory(path)
+    let directory = std.path.join_in(flavor, parent, ".nd2-capture-$pid-$nonce")
     if (try std.sys.Fs.create_dir_mode(directory, 448)).is_err() { return false }
     defer { let _ = try std.sys.Fs.remove_tree(directory) }
-    let staged = std.path.join(directory, "viewer.png")
+    let staged = std.path.join_in(flavor, directory, "viewer.png")
     if !sh.screenshot(staged) { return false }
     let options = std.sys.CopyOptions { overwrite: .FailIfExists }
     (try std.sys.Fs.copy_file_with(staged, path, options)).is_ok()

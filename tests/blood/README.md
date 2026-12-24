@@ -36,15 +36,49 @@ The second command also captures offscreen PNGs of the actual Blood UI. It
 requires a GPU session and FFmpeg on `PATH` or set via `FFMPEG`. It checks the
 image area for coordinate and channel changes, black output with all channels
 hidden, and distinct, consistently oriented Balanced, Volume and Detail views.
-The third command uses the default build's C++ compiler and libCZI to generate
-temporary cases for sparse planes, partial pyramids and float data.
+The third command uses the native build's CMake configuration and libCZI to
+generate temporary cases for sparse planes, partial pyramids and float data.
+Keep `build-blood/native/CMakeCache.txt` and the libCZI installation available
+when running it, including against a packaged viewer.
 
 After fetching with `--large`, run `python3 tests/blood/smoke.py --large`
 to include the 33-slice ND2, the SIM stack, the 14-bit time series and three
 CZI scenes. Use `--screenshots DIR` to keep the PNGs in a new directory.
 Pass another executable as a positional argument to test a packaged build,
 `--nd2-only` for a build without CZI, or `--cache DIR` to select a different
-sample cache. The default executable is `build-blood/nd2-viewer`.
+sample cache. The default executable is `build-blood/nd2-viewer` or
+`build-blood/nd2-viewer.exe` on Windows.
+
+## Windows verification
+
+Run these checks in x64 PowerShell 7 from the repository root with the
+[build prerequisites](../../README.md#build-and-launch). Set `ND2SDK_ROOT` to
+the Nikon shared SDK directory if it is outside the default location. Put
+FFmpeg with libx264 on `PATH` or set `FFMPEG` to its executable. The two test
+variables enable native checks with real image data and MP4 encoding.
+
+```powershell
+$env:ND2_TEST_SAMPLES = python -X utf8 scripts/fetch-blood-samples.py --large
+$env:ND2_TEST_FFMPEG = '1'
+./scripts/build-blood.ps1 -Test
+python tests/blood/smoke.py --large
+python tests/blood/reader_cases.py
+```
+
+To repeat the package checks from CI, build with the SDK present, run
+`./scripts/package-blood.ps1 -IncludeNikonRuntime` and extract the ZIP to a
+fresh directory outside the build tree. Pass the extracted executable to both
+commands. For example, with its path in `$app`, run
+
+```powershell
+python tests/blood/smoke.py --large --bundled-sdk $app
+python tests/blood/reader_cases.py $app
+```
+
+`--bundled-sdk` removes the inherited `ND2SDK_ROOT` for the smoke test. The
+suite also checks that an invalid explicit override blocks ND2 and leaves CZI
+usable. On Windows without symlink privileges, only the real symlink probes
+are omitted. Regular-file, hard-link and in-memory symlink checks still run.
 
 ## Expected data
 

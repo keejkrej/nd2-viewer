@@ -170,9 +170,10 @@ pub fn redraw_image(mut s: State) {
 }
 
 pub fn short_name(path: str) -> str {
-    let parts = path.replace("\\", "/").split("/")
-    if parts.len() == 0 { return "" }
-    parts[parts.len() - 1].clone()
+    // Display names and export suggestions can also come from Windows paths on Unix.
+    let flavor = if path.contains("\\") { std.path.PathFlavor.Windows } else { std.path.host_flavor() }
+    if path.ends_with("/") || path.ends_with("\\") { return "" }
+    std.path.file_name_in(flavor, path) ?? ""
 }
 
 pub fn shorten(value: str, max_bytes: u64) -> str {

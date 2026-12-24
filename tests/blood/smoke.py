@@ -13,8 +13,9 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[2]
-FFMPEG = (os.getenv("FFMPEG") or shutil.which("ffmpeg")
-          or shutil.which("ffmpeg", path="/opt/homebrew/bin:/usr/local/bin"))
+FFMPEG = os.getenv("FFMPEG") or shutil.which("ffmpeg")
+if not FFMPEG and os.name != "nt":
+    FFMPEG = shutil.which("ffmpeg", path="/opt/homebrew/bin:/usr/local/bin")
 VIEW_WIDTH, VIEW_HEIGHT = 96, 72
 STACK = "dims_z5t3c2y32x32.nd2"
 CELLS = "CD_s_1_t_3_c_2_z_5.czi"
@@ -50,8 +51,8 @@ LARGE = {
 }
 
 
-def invoke(app, *args, error=None):
-    result = subprocess.run([app, *args], capture_output=True, text=True, timeout=90)
+def invoke(app, *args, error=None, env=None):
+    result = subprocess.run([app, *args], capture_output=True, encoding="utf-8", timeout=90, env=env)
     if error is None:
         if result.returncode == 0:
             return result.stdout
@@ -89,8 +90,15 @@ def inspect_planes(app, image, dimensions, axes, spacing, first, last):
     print(f"Verified {image.name} ({len(selections)} raw plane{'s' if last else ''})")
 
 
-def check_errors(app, cache, work):
+def check_errors(app, cache, work, nd2_only):
     stack = cache / STACK
+    # An explicit SDK override must take priority even over a bundled runtime.
+    bad_sdk = dict(os.environ, ND2SDK_ROOT=str(work / "missing SDK"))
+    invoke(app, stack, "--inspect", error="ND2SDK_ROOT", env=bad_sdk)
+    if not nd2_only:
+        invoke(app, cache / CELLS, "--inspect", env=bad_sdk)
+    print("Verified invalid ND2SDK_ROOT handling")
+
     invoke(app, stack, "--inspect", "--coords", "1,5", error="Z=5")
     invoke(app, stack, "--inspect", "--coords", "3,0", error="Time=3")
     invoke(app, stack, "--inspect", "--coords", "0", error="coordinates")
@@ -108,19 +116,32 @@ def check_errors(app, cache, work):
     source = work / "source.nd2"
     original = stack.read_bytes()
     source.write_bytes(original)
+    invoke(app, source, "--inspect")
     existing = work / "existing.png"
     existing.write_bytes(b"keep")
+    hard = work / "hard.png"
+    os.link(source, hard)
     link = work / "alias.png"
-    link.symlink_to(source)
     dangling = work / "dangling.png"
-    dangling.symlink_to(reject)
+    symlinks = []
+    try:
+        link.symlink_to(source)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:  # ERROR_PRIVILEGE_NOT_HELD
+            raise
+        print("Windows denied symlink creation. Testing regular files and hard links only.")
+    else:
+        dangling.symlink_to(reject)
+        symlinks = [link, dangling]
     invoke(app, source, "--headless-render", source, error="new .png")
-    for output in (existing, link, dangling):
+    for output in (existing, hard, *symlinks):
         invoke(app, source, "--headless-render", output, error="Cannot create screenshot")
     if (source.read_bytes() != original or existing.read_bytes() != b"keep" or
-            not link.is_symlink() or not dangling.is_symlink() or reject.exists()):
+            hard.is_symlink() or not hard.samefile(source) or
+            any(not path.is_symlink() for path in symlinks) or reject.exists()):
         raise AssertionError("A rejected screenshot changed an input or output")
-    print("Verified screenshot extension, existing files and symlink protection")
+    print("Verified screenshot extension, existing files and hard links" +
+          (", including symlink protection" if symlinks else ""))
 
 
 def viewport(app, image, output, *args):
@@ -180,9 +201,11 @@ def check_views(app, image, work, coords, hide, all_channels):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("app", type=Path, nargs="?", default=ROOT / "build-blood/nd2-viewer")
+    executable = "nd2-viewer.exe" if os.name == "nt" else "nd2-viewer"
+    parser.add_argument("app", type=Path, nargs="?", default=ROOT / "build-blood" / executable)
     parser.add_argument("--cache", type=Path, default=os.getenv("ND2_TEST_SAMPLES"))
     parser.add_argument("--large", action="store_true", help="also check the larger public stacks")
+    parser.add_argument("--bundled-sdk", action="store_true", help="test without an inherited ND2SDK_ROOT")
     parser.add_argument("--nd2-only", action="store_true", help="skip CZI on an ND2-only build")
     parser.add_argument("--inspect-only", action="store_true", help="skip rendering and FFmpeg")
     parser.add_argument("--screenshots", type=Path, help="retain PNGs in a new directory")
@@ -192,19 +215,21 @@ def main():
         parser.error(f"Build the Blood viewer first or specify its executable. Missing {app}")
     if not args.inspect_only and not FFMPEG:
         parser.error("Install FFmpeg, set FFMPEG or use --inspect-only.")
-    verify = [sys.executable, ROOT / "scripts/fetch-blood-samples.py", "--check"]
+    if args.bundled_sdk:
+        os.environ.pop("ND2SDK_ROOT", None)
+    verify = [sys.executable, "-X", "utf8", ROOT / "scripts/fetch-blood-samples.py", "--check"]
     if args.cache:
         verify.extend(["--cache", args.cache])
     cases = SMALL.copy()
     if args.large:
         verify.append("--large")
         cases.update(LARGE)
-    cache = Path(subprocess.check_output(verify, text=True).strip())
+    cache = Path(subprocess.check_output(verify, encoding="utf-8").strip())
     for name, reference in cases.items():
         if not (args.nd2_only and name.endswith(".czi")):
             inspect_planes(app, cache / name, *reference)
-    with tempfile.TemporaryDirectory() as tmp:
-        check_errors(app, cache, Path(tmp))
+    with tempfile.TemporaryDirectory(prefix="nd2 β ") as tmp:
+        check_errors(app, cache, Path(tmp), args.nd2_only)
         if args.inspect_only:
             return
         work = args.screenshots or Path(tmp)

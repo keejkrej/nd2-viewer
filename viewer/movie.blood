@@ -50,11 +50,11 @@ pub fn start_movie(mut encoder: MovieEncoder, path: str, settings: MovieSettings
         fail ProcessingError { message: "Choose a valid start, end, positive step and frame rate." }
     }
     let r = bounded_roi(width, height, settings.roi)?
-    if !std.text.eq_ignore_ascii_case(std.path.extension(path) ?? "", "mp4") || r.width > 16384 || r.height > 16384 {
+    if !std.text.eq_ignore_ascii_case(file_extension(path), "mp4") || r.width > 16384 || r.height > 16384 {
         fail ProcessingError { message: "Select an .mp4 path and an image at most 16384 pixels on each side." }
     }
 
-    let report = std.path.with_extension(path, "warnings.txt") ?? "${path}.warnings.txt"
+    let report = movie_report_path(path)
     let batch = begin_export([path.clone(), report])?
     errdefer discard_export(batch)
     let staged = batch.files[0].staged

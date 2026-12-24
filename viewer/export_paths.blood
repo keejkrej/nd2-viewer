@@ -1,5 +1,20 @@
 namespace viewer
 
+// Blood's unqualified path helpers always use POSIX syntax. Keep native
+// paths intact, including Windows drive roots, UNC shares and mixed separators.
+priv fn file_directory(path: str, flavor: std.path.PathFlavor = std.path.host_flavor()) -> str {
+    let parent = std.path.parent_in(flavor, path) ?? ""
+    if parent.is_empty() { "." } else { move parent }
+}
+
+priv fn file_extension(path: str, flavor: std.path.PathFlavor = std.path.host_flavor()) -> str {
+    std.path.extension_in(flavor, path) ?? ""
+}
+
+priv fn movie_report_path(path: str) -> str {
+    std.path.with_extension_in(std.path.host_flavor(), path, "warnings.txt") ?? "${path}.warnings.txt"
+}
+
 // Metadata can contain path separators, control characters or very long text.
 // Use it only as a bounded component in the generated name.
 priv fn export_token(value: str, limit: u64) -> str {
@@ -19,7 +34,7 @@ priv fn export_token(value: str, limit: u64) -> str {
 }
 
 priv fn export_stem(source: str, info: Info, coords: Vec<u64>, roi: Roi, skip: u64) -> str {
-    let leaf = std.path.file_name(source.replace("\\", "/")) ?? "frame"
+    let leaf = short_name(source)
     let stem = export_token(std.path.with_extension(leaf, "") ?? leaf, 72)
     if stem.is_empty() { stem = "frame" }
     for i in 0..std.num.min(info.axes.len(), coords.len()) {
@@ -45,7 +60,7 @@ pub fn movie_name(source: str, info: Info, coords: Vec<u64>, axis: u64, settings
 }
 
 pub fn tiff_paths(path: str, info: Info) -> Vec<str> {
-    let stem = std.path.with_extension(path, "") ?? path.clone()
+    let stem = std.path.with_extension_in(std.path.host_flavor(), path, "") ?? path.clone()
     let paths = Vec.with_capacity<str>(info.channels.len())
     for i in 0..info.channels.len() {
         let label = export_token(info.channels[i].name, 48)

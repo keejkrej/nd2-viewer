@@ -95,7 +95,7 @@ fn choose_export(mut s: State) needs { ui.desktop.Host } fails { ProcessingError
     } else {
         frame_name(s.path, s.doc.info, s.coords, tool_region(s), ext)
     }
-    let directory = std.path.parent(s.path) ?? "."
+    let directory = file_directory(s.path)
     let opts = ui.desktop.SaveFileOptions {
         title: .Some(if movie { "Export movie" } else { "Export frame" }),
         prompt: .Some("Export"),
@@ -105,7 +105,7 @@ fn choose_export(mut s: State) needs { ui.desktop.Host } fails { ProcessingError
     let path = ui.desktop.save_file(opts) catch {
         ui.desktop.Error.Unsupported => {
             s.tools.destination = .Manual
-            s.tools.path = std.path.join(directory, name)
+            s.tools.path = std.path.join_in(std.path.host_flavor(), directory, name)
             return
         }
         ui.desktop.Error.InvalidInput { message } | ui.desktop.Error.Failed { message } | ui.desktop.Error.InvalidUrl { message } =>
@@ -123,7 +123,7 @@ fn check_destination(mut s: State) -> bool needs { std.sys.Fs } fails { Processi
     let ext = file_suffix(s.tools.page)
     let path = s.tools.path
     if path.trim().is_empty() { fail ProcessingError { message: "Choose an output file." } }
-    let suffix = std.path.extension(path) ?? ""
+    let suffix = file_extension(path)
     let missing = suffix.is_empty()
     if !missing && !std.text.eq_ignore_ascii_case(ext, suffix) {
         fail ProcessingError { message: "Choose a file ending in .$ext." }
@@ -135,7 +135,7 @@ fn check_destination(mut s: State) -> bool needs { std.sys.Fs } fails { Processi
         Vec.new<str>()
     }
     if s.tools.page == .Movie {
-        outputs.push(std.path.with_extension(s.tools.path, "warnings.txt") ?? "${s.tools.path}.warnings.txt")
+        outputs.push(movie_report_path(s.tools.path))
     }
     if s.tools.page != .Tiff { outputs.push(s.tools.path.clone()) }
     let conflicts = Vec.new<str>()
@@ -163,7 +163,7 @@ fn save_still(mut s: State) needs { std.sys.Fs } fails { ProcessingError } {
                                tool_region(s), png, tiffs)?
     let files = if count == 1 { "1 file" } else { "$count files" }
     s.notice = if s.tools.page != .Tiff { "Saved ${short_name(path)}" }
-        else { "Exported $files to ${std.path.parent(path) ?? "."}" }
+        else { "Exported $files to ${file_directory(path)}" }
     s.tools = Tools {}
 }
 

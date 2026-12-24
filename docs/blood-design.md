@@ -47,14 +47,15 @@ roles today and change independently later.
 - **Space** and **Return** activate the focused button before any window
   shortcut. In coordinate fields the arrows move the caret and Space leaves
   playback unchanged. **⌘⇧I** toggles the inspector on macOS and
-  **Ctrl+Shift+I** does so on Linux.
+  **Ctrl+Shift+I** does so on Windows and Linux.
 - **Auto** recalculates levels once. Each **Live** checkbox follows future
   frames. A dash on the group switch means some channels are live. Select
   a histogram to tune it in place. **Escape** restores the original settings.
 
 ## Verification
 
-Run `./scripts/build-blood.sh --dev --test`. The
+Run `./scripts/build-blood.sh --dev --test`, or
+`./scripts/build-blood.ps1 -Dev -Test` on Windows. The
 [palette tests](../viewer/palette_tests.blood) check native button names,
 switch states, focus and contrast. Maintain at least 4.5∶1 for text and
 3∶1 for field edges, focus and control indicators. Check overlay contrast

@@ -1,0 +1,41 @@
+namespace viewer
+
+pub struct DisplayPixels {
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub rgba: Vec<u8> = []
+}
+
+// Only the GPU upload needs this copy. Keep navigation, probes, ROI and
+// exports in source coordinates. Partition the full image into boxes so
+// even a very narrow mosaic contributes every column to the preview.
+pub fn downsample_for_display(pixels: Vec<u8>, width: u64, height: u64) -> DisplayPixels {
+    let limit = 16384u64
+    let edge = std.num.max(width, height)
+    if edge <= limit || width == 0 || height == 0 ||
+        pixels.len() / 4 / width != height || pixels.len() != width * height * 4 {
+        return DisplayPixels {}
+    }
+    let w = std.num.max(1, (width * limit + edge / 2) / edge)
+    let h = std.num.max(1, (height * limit + edge / 2) / edge)
+    let rgba = Vec.zeroed_u8(w * h * 4)
+    for y in 0..h {
+        let top = y * height / h
+        let bottom = (y + 1) * height / h
+        for x in 0..w {
+            let left = x * width / w
+            let right = (x + 1) * width / w
+            let count = (right - left) * (bottom - top)
+            let sums = [0u64, 0, 0, 0]
+            for row in top..bottom {
+                for col in left..right {
+                    let source = (row * width + col) * 4
+                    for c in 0..4u64 { sums[c] += pixels[source + c].to_u64() }
+                }
+            }
+            let target = (y * w + x) * 4
+            for c in 0..4u64 { rgba[target + c] = ((sums[c] + count / 2) / count).to_u8() }
+        }
+    }
+    DisplayPixels { width: w, height: h, rgba }
+}

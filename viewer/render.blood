@@ -1,0 +1,92 @@
+namespace viewer
+
+priv fn canvas_area(bounds: PlaneBounds, width: u64, height: u64) -> PlaneBounds {
+    if bounds.width == 0 || bounds.height == 0 { return PlaneBounds { width, height } }
+    if bounds.x >= width || bounds.y >= height { return PlaneBounds {} }
+    PlaneBounds {
+        x: bounds.x, y: bounds.y,
+        width: std.num.min(bounds.width, width - bounds.x),
+        height: std.num.min(bounds.height, height - bounds.y),
+    }
+}
+
+pub fn acquired_area(frame: Frame) -> PlaneBounds {
+    canvas_area(frame.bounds, frame.width, frame.height)
+}
+
+priv fn renderable_frame(frame: Frame) -> bool {
+    if !frame.original32.is_empty() && !frame.pixels.is_empty() { return false }
+    let n = sample_count(frame)
+    if acquired_area(frame).width == 0 { return false }
+    frame.width > 0 && frame.height > 0 && frame.channels > 0 &&
+    n / frame.width / frame.height == frame.channels &&
+    n == frame.channels * frame.width * frame.height
+}
+
+// Build once per render. Disabled channels require no work in the pixel loop.
+@derive(Copy)
+priv struct Transfer {
+    index: u64
+    low: f64
+    scale: f64
+    red: f64
+    green: f64
+    blue: f64
+}
+
+priv fn transfers(channels: Vec<Channel>, components: u64) -> Vec<Transfer> {
+    let active = Vec.new<Transfer>()
+    for i in 0..std.num.min(channels.len(), components) {
+        let c = channels[i]
+        if c.enabled && c.high > c.low && c.gain > 0.0 {
+            active.push(Transfer {
+                index: i
+                low: c.low
+                scale: c.gain / (c.high - c.low)
+                red: ((c.color >> 16) & 255).to_f64()
+                green: ((c.color >> 8) & 255).to_f64()
+                blue: (c.color & 255).to_f64()
+            })
+        }
+    }
+    move active
+}
+
+priv fn colorize(frame: Frame, active: Vec<Transfer>, mut rgba: [u8]) {
+    let area = acquired_area(frame)
+    // The complete canvas remains addressable for ROI and exports. Missing
+    // pixels are opaque black even when a signed window straddles zero.
+    if area.width != frame.width || area.height != frame.height {
+        for i in 0..(frame.width * frame.height) { rgba[i * 4 + 3] = 255 }
+    }
+    for y in area.y..(area.y + area.height) {
+        for x in area.x..(area.x + area.width) {
+            let i = y * frame.width + x
+            let red: f64 = 0.0
+            let green: f64 = 0.0
+            let blue: f64 = 0.0
+            let offset = i * frame.channels
+            for t in active {
+                let value = sample_value(frame, offset + t.index)
+                if !value.is_finite() { continue }
+                let level = ((value - t.low) * t.scale).clamp(0.0, 1.0)
+                red += level * t.red
+                green += level * t.green
+                blue += level * t.blue
+            }
+            rgba[i * 4] = (red + 0.5).min(255.0).to_u8()
+            rgba[i * 4 + 1] = (green + 0.5).min(255.0).to_u8()
+            rgba[i * 4 + 2] = (blue + 0.5).min(255.0).to_u8()
+            rgba[i * 4 + 3] = 255
+        }
+    }
+}
+
+// Straight RGBA8, rows in the same top-to-bottom order as the raw frame.
+pub fn render_frame(frame: Frame, channels: Vec<Channel>) -> Vec<u8> {
+    if !renderable_frame(frame) { return [] }
+    let active = transfers(channels, frame.channels)
+    let rgba = Vec.zeroed_u8(frame.width * frame.height * 4)
+    colorize(frame, active, mut rgba.view_of_mut())
+    move rgba
+}

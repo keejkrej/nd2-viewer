@@ -1,0 +1,138 @@
+namespace viewer
+
+// Raw 32-bit channels may contain negatives, non-finite floats, or values
+// above 65535. Measure one finite range in source units before binning it.
+priv fn scan_32(frame: Frame, index: u64, mut h: Histogram, count: bool) {
+    if index >= frame.channels || frame.original32.is_empty() || !renderable_frame(frame) { return }
+    let area = acquired_area(frame)
+    let span = h.max - h.min
+    for y in area.y..(area.y + area.height) {
+        let start = (y * frame.width + area.x) * frame.channels + index
+        for x in 0..area.width {
+            let value = sample_value(frame, start + x * frame.channels)
+            if !value.is_finite() { continue }
+            if !count {
+                h.min = h.min.min(value)
+                h.max = h.max.max(value)
+            } else {
+                let last = h.bins.len() - 1
+                let bin = if span > 0.0 { ((value - h.min) * last.to_f64() / span).to_u64() } else { 0 }
+                h.bins[std.num.min(bin, last)] += 1
+            }
+        }
+    }
+}
+
+priv fn empty_32() -> Histogram {
+    Histogram { min: 1.0e40, max: -1.0e40, bins: Vec.filled(256, 0) }
+}
+
+priv fn histogram32_frame(frame: Frame, index: u64) -> Histogram {
+    let h = empty_32()
+    scan_32(frame, index, mut h, false)
+    if h.min > h.max { h.min = 0.0; h.max = 0.0 }
+    else { scan_32(frame, index, mut h, true) }
+    move h
+}
+
+priv fn histogram32_volume(volume: Volume, index: u64) -> Histogram {
+    let h = empty_32()
+    for count in [false, true] {
+        for z in 0..volume.planes.len() {
+            if z < volume.missing.len() && volume.missing[z] { continue }
+            scan_32(volume.planes[z], index, mut h, count)
+        }
+        if h.min > h.max { h.min = 0.0; h.max = 0.0; break }
+    }
+    move h
+}
+
+// Ordered integer keys allow selection of exact percentiles in two scans
+// with bounded storage. Negative IEEE floats run in reverse bit order.
+@inline
+priv fn ordered_32(word: u32, floating: bool) -> u64 {
+    if !floating { return word.to_u64() }
+    if (word & 0x7f800000) == 0x7f800000 { return std.u64.MAX }
+    let mask = if word >= 0x80000000 { 0xffffffffu32 } else { 0x80000000u32 }
+    (word ^ mask).to_u64()
+}
+
+priv fn original_32(key: u64, floating: bool) -> f64 {
+    if !floating { return key.to_f64() }
+    let mask = if key >= 0x80000000 { 0x80000000u32 } else { 0xffffffffu32 }
+    sample32(key.to_u32() ^ mask, true)
+}
+
+@derive(Copy)
+priv struct Rank32 { prefix: u64, skip: u64 }
+
+priv fn locate_rank_32(bins: Vec<u64>, rank: u64) -> Rank32 {
+    let before = 0u64
+    for i in 0..bins.len() {
+        let after = before + bins[i]
+        if rank < after { return Rank32 { prefix: i, skip: rank - before } }
+        before = after
+    }
+    Rank32 { prefix: 0, skip: 0 }
+}
+
+priv fn auto_32(frame: Frame, index: u64, mut channel: Channel) -> bool {
+    if index >= frame.channels || !renderable_frame(frame) { return false }
+    let prefix_counts = Vec.filled<u64>(65536, 0)
+    let total = 0u64
+    let area = acquired_area(frame)
+    for y in area.y..(area.y + area.height) {
+        let start = (y * frame.width + area.x) * frame.channels + index
+        for x in 0..area.width {
+            let key = ordered_32(frame.original32[start + x * frame.channels], frame.floating)
+            if key != std.u64.MAX {
+                prefix_counts[key >> 16] += 1
+                total += 1
+            }
+        }
+    }
+    if total == 0 { return false }
+    sanitize_percentiles(mut channel)
+    let last = total - 1
+    let lo = channel.low_pct / 100.0 * last.to_f64()
+    let hi = channel.high_pct / 100.0 * last.to_f64()
+    let ranks = [
+        locate_rank_32(prefix_counts, lo.to_u64()),
+        locate_rank_32(prefix_counts, std.num.min(lo.to_u64() + 1, last)),
+        locate_rank_32(prefix_counts, hi.to_u64()),
+        locate_rank_32(prefix_counts, std.num.min(hi.to_u64() + 1, last)),
+    ]
+    // Only the one to four high-word buckets surrounding the requested
+    // ranks need a low-word histogram, at most 2 MiB for any plane size.
+    let slots = Vec.filled<u8>(65536, 0)
+    let suffixes = Vec.new<Vec<u64>>()
+    for rank in ranks {
+        if slots[rank.prefix] == 0 {
+            suffixes.push(Vec.filled(65536, 0))
+            slots[rank.prefix] = suffixes.len().to_u8()
+        }
+    }
+    for y in area.y..(area.y + area.height) {
+        let start = (y * frame.width + area.x) * frame.channels + index
+        for x in 0..area.width {
+            let key = ordered_32(frame.original32[start + x * frame.channels], frame.floating)
+            if key != std.u64.MAX {
+                let slot = slots[key >> 16].to_u64()
+                if slot > 0 { suffixes[slot - 1][key & 65535] += 1 }
+            }
+        }
+    }
+    let values = [0.0f64, 0.0, 0.0, 0.0]
+    for i in 0..4u64 {
+        let rank = ranks[i]
+        let slot = slots[rank.prefix].to_u64() - 1
+        let suffix = locate_rank_32(suffixes[slot], rank.skip)
+        values[i] = original_32((rank.prefix << 16) | suffix.prefix, frame.floating)
+    }
+    channel.low = values[0].lerp(values[1], lo - lo.floor())
+    let high = values[2].lerp(values[3], hi - hi.floor())
+    // A flat signal at a large f32 magnitude may not change when adding 1.
+    let epsilon = (channel.low.abs() * 1.0e-12).max(1.0e-12)
+    channel.high = if high > channel.low { high } else { channel.low + epsilon }
+    true
+}

@@ -1,0 +1,201 @@
+namespace viewer
+
+test "integer plots remove only unreachable bins and retain missing sample levels" {
+    let frame = Frame { width: 6, height: 1, channels: 1, pixels: [81, 81, 81, 81, 82, 85] }
+    let chart = histogram(frame, 0)
+    assert chart.bins.len() == 256
+    assert histogram_heights(chart, false, 10.0) == [10.0, 5.0, 0.0, 0.0, 5.0]
+    let continuous = histogram_heights(chart, true, 10.0)
+    assert continuous.len() == 256 && continuous[63] == 5.0 && continuous[64] == 0.0
+    let wide = histogram(Frame { width: 2, height: 1, channels: 1, pixels: [1, 65535] }, 0)
+    assert histogram_heights(wide, false, 10.0).len() == 256
+    assert histogram_x(81.0, chart, ROW_WIDTH) == 0.0
+    assert histogram_x(85.0, chart, ROW_WIDTH) == ROW_WIDTH - 1.0
+}
+
+priv fn channel_scene() -> State {
+    let info = Info {
+        width: 3, height: 1, bits: 16, storage_bits: 16,
+        axes: [Axis { name: "Time", kind: "time", size: 5 }, Axis { name: "Z", kind: "z", size: 3 }],
+        channels: [ChannelInfo { name: "Bright", color: 0xffffff }, ChannelInfo { name: "Dark", color: 0x111112 }],
+    }
+    let frame = Frame { width: 3, height: 1, channels: 2, pixels: [0, 5, 50, 10, 100, 30] }
+    let charts: Vec<Histogram> = [histogram(frame, 0), histogram(frame, 1)]
+    let channels = default_channels(info)
+    channels[0].live = false
+    channels[0].high = 100.0
+    let s = State {
+        doc: Document { info, handle: 1 }, path: "channels.nd2", coords: [0, 1], time_axis: 0, z_axis: 1,
+        frame, channels, charts,
+    }
+    resize_viewer(mut s, ui.Size { w: 920.0, h: 620.0 })
+    move s
+}
+
+priv fn channel_controls() -> ui.Id {
+    ui.key("root").child("window").child("workspace").child("sidebar").child("channels")
+}
+
+test "compact histogram advertises editing on hover and defers dragged levels until release" {
+    let s = channel_scene()
+    let w = ui.Scene.open<Msg>(512, s.window_w, s.window_h)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    w.prefer(.Instant)
+    let _ = w.step(s, mut shell, text)
+    let row = channel_controls().child("channel-0")
+    let graph = row.child("histogram").child("action")
+    assert w.a11y.speak(graph) == "Adjust Bright levels, button"
+    assert w.a11y.speak(row.child("line").child("swatch").child("action")) == "Change Bright color, button"
+    let .Some(r) = w.rect_of(graph) else { assert false; return }
+    w.input(mut s, .Move { x: r.x + 2.0, y: r.y + r.h - 3.0 })
+    assert w.hovered() == graph
+    let _ = w.step(s, mut shell, text)
+    assert w.rect_of(row.child("line").child("hint")).is_some()
+    w.input(mut s, .Focus { id: graph })
+    assert w.focused() == graph
+    w.input(mut s, .Key { key: .Enter })
+    assert s.dialog == .Tune && !s.playing
+    let _ = w.step(s, mut shell, text)
+    let chart = ui.key("root").child("backdrop").child("tuning").child("plot").child("chart")
+    let .Some(p) = w.rect_of(chart) else { assert false; return }
+    let old = s.channels[0]
+    let y = p.y + p.h * 0.5
+    let x = p.x + p.w * 0.75
+    w.input(mut s, .Down { x: p.x + p.w - 1.0, y: p.y + 2.0 })
+    w.input(mut s, .Move { x, y })
+    assert s.tuning.marker_high == 75.0 && s.channels[0] == old
+    w.input(mut s, .Up { x, y })
+    assert s.channels[0].high == 75.0 && s.channels[0].low == 0.0
+    w.input(mut s, .Key { key: .Escape })
+    assert s.channels[0] == old && s.dialog == .Closed
+}
+
+test "master live control resolves mixed channels and the compact check targets only its own channel" {
+    let s = channel_scene()
+    let w = ui.Scene.open<Msg>(512, s.window_w, s.window_h)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    w.prefer(.Instant)
+    let _ = w.step(s, mut shell, text)
+    let master = channel_controls().child("title").child("live")
+    assert w.a11y.speak(master.child("action")) == "Live all, switch, mixed"
+    let .Some(toggle) = w.rect_of(master) else { assert false; return }
+    let x = toggle.x + toggle.w - 10.0
+    let y = toggle.y + toggle.h / 2.0
+    w.input(mut s, .Down { x, y })
+    w.input(mut s, .Up { x, y })
+    assert s.channels[0].live && s.channels[1].live
+    let _ = w.step(s, mut shell, text)
+    let check = channel_controls().child("channel-1").child("contrast").child("live").child("action")
+    w.input(mut s, .Focus { id: check })
+    assert w.focused() == check
+    w.input(mut s, .Key { key: .Enter })
+    assert s.channels[0].live && !s.channels[1].live && !s.playing
+}
+
+test "painted tabs select the correct end of out-of-range and coincident windows" {
+    for low in [20.0f64, 200.0] {
+        let s = channel_scene()
+        s.channels[0].low = low
+        s.channels[0].high = 1000.0
+        open_tune(mut s, 0)
+        let w = ui.Scene.open<Msg>(512, s.window_w, s.window_h)
+        let shell = ui.FakeShell {}
+        w.prefer(.Instant)
+        let _ = w.step(s, mut shell, ui.OutlineText {})
+        let id = ui.key("root").child("backdrop").child("tuning").child("plot").child("chart")
+        let .Some(p) = w.rect_of(id) else { assert false; return }
+        let right = p.x + p.w - 5.0
+        let top = p.y + 5.0
+        let bottom = p.y + p.h - 5.0
+        let x = p.x + p.w * 0.75
+        w.input(mut s, .Down { x: right, y: top })
+        assert s.tuning.selected_high && s.tuning.marker_low == low
+        w.input(mut s, .Move { x, y: top })
+        assert s.channels[0].high == 1000.0
+        w.input(mut s, .Up { x, y: top })
+        assert s.channels[0].high == (low + 1.0).max(75.0) && s.channels[0].low == low
+        if low > 100.0 {
+            let _ = w.step(s, mut shell, ui.OutlineText {})
+            w.input(mut s, .Down { x: right, y: bottom })
+            assert !s.tuning.selected_high && s.tuning.marker_high == 201.0
+            w.input(mut s, .Up { x, y: bottom })
+            assert s.channels[0].low == 75.0 && s.channels[0].high == 201.0
+        }
+    }
+}
+
+test "compact range exposes both long thresholds on separate lines and as one named action" {
+    let s = channel_scene()
+    s.channels[0].low = -1.0173629723425656e-39
+    s.channels[0].high = -1.0173629723425651e-39
+    let (lo, hi) = intensity_bounds(s.channels[0].low, s.channels[0].high)
+    let w = ui.Scene.open<Msg>(512, s.window_w, s.window_h)
+    let shell = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step(s, mut shell, ui.OutlineText {})
+    let range = channel_controls().child("channel-0").child("contrast").child("range")
+    assert w.a11y.speak(range.child("action")) == "Black level $lo, white level $hi, button"
+    let .Some(black) = w.rect_of(range.child("values").child("low")) else { assert false; return }
+    let .Some(white) = w.rect_of(range.child("values").child("high")) else { assert false; return }
+    assert black.y + black.h <= white.y && black.x == white.x
+    assert white.x + white.w <= s.window_w - GAP_XL
+}
+
+test "invalid tuning disables Apply for pointer and keyboard until corrected" {
+    let s = channel_scene()
+    let original = s.channels[0]
+    open_tune(mut s, 0)
+    update_viewer(mut s, .TuneField(.LowPct, "900"))
+    let w = ui.Scene.open<Msg>(512, s.window_w, s.window_h)
+    let shell = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step(s, mut shell, ui.OutlineText {})
+    let panel = ui.key("root").child("backdrop").child("tuning")
+    let apply = panel.child("footer").child("save")
+    assert w.control(apply).is_none() && w.rect_of(panel.child("message")).is_some()
+    let .Some(r) = w.rect_of(apply) else { assert false; return }
+    let x = r.x + r.w / 2.0
+    let y = r.y + r.h / 2.0
+    w.input(mut s, .Down { x, y })
+    w.input(mut s, .Up { x, y })
+    w.input(mut s, .Focus { id: panel.child("percentiles").child("lower").child("input") })
+    w.input(mut s, .Key { key: .Enter })
+    assert s.dialog == .Tune && !s.tuning.problem.is_empty() && s.channels[0] == original
+    update_viewer(mut s, .TuneField(.LowPct, "10"))
+    w.invalidate()
+    let _ = w.step(s, mut shell, ui.OutlineText {})
+    assert w.control(apply).is_some() && w.rect_of(panel.child("message")).is_none()
+    w.input(mut s, .Focus { id: apply })
+    w.input(mut s, .Key { key: .Enter })
+    assert s.dialog == .Closed && s.channels[0].low_pct == 10.0
+}
+
+test "cancelling a threshold drag restores levels and only clears resolved validation errors" {
+    for invalid_gain in [false, true] {
+        let s = channel_scene()
+        let original = s.channels[0]
+        open_tune(mut s, 0)
+        update_viewer(mut s, .TuneField(.Low, ""))
+        if invalid_gain { update_viewer(mut s, .TuneField(.Gain, "")) }
+        let w = ui.Scene.open<Msg>(512, s.window_w, s.window_h)
+        let shell = ui.FakeShell {}
+        w.prefer(.Instant)
+        let _ = w.step(s, mut shell, ui.OutlineText {})
+        let panel = ui.key("root").child("backdrop").child("tuning")
+        let apply = panel.child("footer").child("save")
+        assert !s.tuning.problem.is_empty() && w.control(apply).is_none()
+        let .Some(p) = w.rect_of(panel.child("plot").child("chart")) else { assert false; return }
+        w.input(mut s, .Down { x: p.x + 4.0, y: p.y + p.h - 4.0 })
+        w.input(mut s, .Move { x: p.x + p.w / 4.0, y: p.y + p.h / 2.0 })
+        assert s.tuning.marker_low == 25.0
+        w.input(mut s, .Cancel)
+        let _ = w.step(s, mut shell, ui.OutlineText {})
+        assert s.channels[0] == original && s.tuning.low == "0" && s.tuning.high == "100"
+        assert s.tuning.problem.is_empty() == !invalid_gain
+        assert !invalid_gain || s.tuning.problem.contains("Gain")
+        assert w.control(apply).is_some() == !invalid_gain
+        assert w.rect_of(panel.child("message")).is_some() == invalid_gain
+    }
+}

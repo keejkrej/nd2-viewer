@@ -1,0 +1,61 @@
+namespace viewer
+
+// Intensities are in unscaled sample units. The percentiles stay with a
+// channel when the user moves to a different plane or timepoint.
+@derive(Copy, Eq)
+pub struct Channel {
+    pub enabled: bool = true
+    pub color: u32 = 0xffffff
+    pub low: f64 = 0.0
+    pub high: f64 = 65535.0
+    pub low_pct: f64 = 0.1
+    pub high_pct: f64 = 99.9
+    pub live: bool = true
+    pub gain: f64 = 1.0
+}
+
+pub struct Histogram {
+    pub bins: Vec<u64> = []
+    pub min: f64 = 0.0
+    pub max: f64 = 0.0
+}
+
+pub struct Volume {
+    pub planes: Vec<Frame> = []
+    // Movie export keeps the original Z positions of failed reads. Zero
+    // data alone cannot mean black when a signed window begins below zero.
+    pub missing: Vec<bool> = []
+    pub dx: f64 = 1.0
+    pub dy: f64 = 1.0
+    pub dz: f64 = 1.0
+}
+
+@derive(Copy, Eq)
+pub enum RenderMode { Balanced, Volume, Detail }
+
+// Degrees, with camera zero looking down the Z axis at an upright XY image.
+@derive(Copy, Eq)
+pub struct Camera {
+    pub yaw: f64 = -35.0
+    pub pitch: f64 = 25.0
+    pub zoom: f64 = 1.0
+    pub mode: RenderMode = .Balanced
+}
+
+// Scalar samples are packed into the union of acquired rectangles. Bounds
+// retain the global offset, and the source planes stay on the full canvas.
+pub struct VolumeTexture {
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub depth: u64 = 0
+    pub bounds: PlaneBounds = PlaneBounds {}
+    pub missing: Vec<bool> = []
+    pub dx: f64 = 1.0
+    pub dy: f64 = 1.0
+    pub dz: f64 = 1.0
+    pub channels: Vec<Channel> = []
+    pub components: u64 = 0
+    pub pixels: Vec<u16> = []
+    pub original32: Vec<u32> = []
+    pub floating: bool = false
+}

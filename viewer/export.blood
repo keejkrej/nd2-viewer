@@ -1,0 +1,198 @@
+namespace viewer
+
+priv fn write_image(path: str, bytes: [u8]) needs { std.sys.Fs } fails { ProcessingError } {
+    std.sys.Fs.write_atomic(path, bytes) catch {
+        std.sys.IoError { kind, .. } => fail ProcessingError { message: "Cannot save $path. ${kind.message()}" }
+    }
+}
+
+priv fn encode_png(path: str, rgba: Vec<u8>, width: u64, height: u64, roi: Roi)
+    -> Vec<u8> fails { ProcessingError } {
+    if !std.text.eq_ignore_ascii_case(file_extension(path), "png") {
+        fail ProcessingError { message: "Choose a PNG file." }
+    }
+    let r = bounded_roi(width, height, roi)?
+    if r.width > image.MAX_RASTER_PIXELS / r.height {
+        fail ProcessingError { message: "PNG export exceeds 64 million pixels. Select a smaller region." }
+    }
+    let pixels = crop_rgba(rgba, width, height, r)?
+    let source = image.Image { w: r.width.to_u32(), h: r.height.to_u32(), pixels }
+    image.png_encode(source) catch {
+        image.Error.Malformed => fail ProcessingError { message: "Invalid RGBA image." }
+        image.Error.Unsupported => fail ProcessingError { message: "Unsupported PNG image format." }
+        image.Error.PixelLimit { .. } => fail ProcessingError { message: "PNG image is too large. Select a smaller region." }
+    }
+}
+
+// Little-endian classic TIFF, one uncompressed grayscale strip and one plane per file.
+// No display contrast, colour mapping or 16-bit quantisation reaches the raw pixels.
+priv fn tag(mut out: std.bytes.Bytes, id: u16, kind: u16, value: u32) {
+    out.push_u16_le(id)
+    out.push_u16_le(kind)
+    out.push_u32_le(1)
+    out.push_u32_le(value)
+}
+
+priv fn resolution(mut out: std.bytes.Bytes, spacing: f64, calibrated: bool) {
+    // TIFF density is pixels per centimetre. Use 100000ths of a micrometre
+    // to keep fractional sample spacing with both rational words in uint32.
+    if calibrated {
+        out.push_u32_le(1000000000)
+        out.push_u32_le((spacing * 100000.0).round().to_u32())
+    } else {
+        out.push_u32_le(1)
+        out.push_u32_le(1)
+    }
+}
+
+priv fn tiff_header(info: Info, r: Roi, bits: u32) -> std.bytes.Bytes fails { ProcessingError } {
+    let entries = 15u16
+    let resolution_offset = 8 + 2 + 12 * entries.to_u32() + 4
+    let samples_offset = resolution_offset + 16
+    let bytes = bits.to_u64() / 8
+    if r.width > (4294967295u64 - samples_offset.to_u64()) / bytes / r.height {
+        fail ProcessingError { message: "Channel would exceed the 4 GiB classic TIFF limit." }
+    }
+    let payload = r.width * r.height * bytes
+    let calibrated = info.dx >= 0.00001 && info.dy >= 0.00001 && info.dx <= 42949.0 && info.dy <= 42949.0
+    let out = std.bytes.Bytes.with_capacity(samples_offset.to_u64() + payload)
+    out.push_str("II")
+    out.push_u16_le(42)
+    out.push_u32_le(8)
+    out.push_u16_le(entries)
+    tag(mut out, 256, 4, r.width.to_u32()) // ImageWidth
+    tag(mut out, 257, 4, r.height.to_u32()) // ImageLength
+    tag(mut out, 258, 3, bits)
+    tag(mut out, 259, 3, 1) // Compression.None
+    tag(mut out, 262, 3, 1) // BlackIsZero
+    tag(mut out, 273, 4, samples_offset)
+    tag(mut out, 274, 3, 1) // Orientation.TopLeft
+    tag(mut out, 277, 3, 1) // SamplesPerPixel
+    tag(mut out, 278, 4, r.height.to_u32())
+    tag(mut out, 279, 4, payload.to_u32())
+    tag(mut out, 282, 5, resolution_offset)
+    tag(mut out, 283, 5, resolution_offset + 8)
+    tag(mut out, 284, 3, 1) // PlanarConfiguration.Chunky
+    tag(mut out, 296, 3, if calibrated { 3 } else { 1 })
+    tag(mut out, 339, 3, if info.encoding == "float" { 3 } else { 1 })
+    out.push_u32_le(0)
+    resolution(mut out, info.dx, calibrated)
+    resolution(mut out, info.dy, calibrated)
+    move out
+}
+
+priv fn encode_tiff(frame: Frame, info: Info, channel: u64, roi: Roi)
+    -> std.bytes.Bytes fails { ProcessingError } {
+    let r = channel_roi(frame, channel, roi)?
+    if (info.storage_bits == 32) != !frame.original32.is_empty() || (info.encoding == "float") != frame.floating {
+        fail ProcessingError { message: "Missing original 32-bit channel data." }
+    }
+    let storage = if info.storage_bits > 0 { info.storage_bits } else { info.bits }
+    let bits: u32 = if storage == 32 { 32 } else if storage > 0 && storage <= 8 { 8 } else { 16 }
+    let out = tiff_header(info, r, bits)?
+    for y in r.y..(r.y + r.height) {
+        let offset = (y * frame.width + r.x) * frame.channels + channel
+        for x in 0..r.width {
+            let index = offset + x * frame.channels
+            if bits == 32 {
+                out.push_u32_le(frame.original32[index])
+            } else if bits == 16 {
+                out.push_u16_le(frame.pixels[index])
+            } else {
+                if frame.pixels[index] > 255 {
+                    fail ProcessingError { message: "Sample exceeds the declared 8-bit range." }
+                }
+                out.push_byte(frame.pixels[index].to_u8())
+            }
+        }
+    }
+    move out
+}
+
+// Windows treats these names as devices even before additional extensions.
+priv fn device_stem(name: str) -> bool {
+    let first = std.text.ascii_lower_str(name.split(".")[0].trim())
+    match first {
+        "con" | "prn" | "aux" | "nul" | "conin$" | "conout$" => true
+        _ => {
+            if !first.starts_with("com") && !first.starts_with("lpt") { return false }
+            match first[3..] {
+                "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³" => true
+                _ => false
+            }
+        }
+    }
+}
+
+// ZIP members are flat, even if a destination chosen on Unix contains a
+// Windows separator or drive prefix. Leave room for the channel suffix.
+priv fn zip_preview_name(path: str, flavor: std.path.PathFlavor = std.path.host_flavor()) -> str {
+    let leaf = std.path.file_name_in(flavor, path) ?? ""
+    let stem = std.path.with_extension(leaf, "") ?? ""
+    let name = ""
+    for c in stem.chars() {
+        if name.len() >= 168 { break }
+        if name.is_empty() && (c == '.' || c == ' ') { continue }
+        if c < 32 || (c >= 127 && c < 160) || c == '/' || c == '\\' || c == ':' ||
+            c == '<' || c == '>' || c == '"' || c == '|' || c == '?' || c == '*' {
+            name.push("_")
+        } else {
+            std.text.push_scalar(mut name, c)
+        }
+    }
+    if name.is_empty() { return "frame.png" }
+    if device_stem(name) { return "_$name.png" }
+    "$name.png"
+}
+
+priv fn encode_zip(path: str, info: Info, frame: Frame, rgba: Vec<u8>, width: u64, height: u64, roi: Roi)
+    -> Vec<u8> fails { ProcessingError } {
+    if !std.text.eq_ignore_ascii_case(file_extension(path), "zip") {
+        fail ProcessingError { message: "Choose a ZIP file." }
+    }
+    let preview = zip_preview_name(path)
+    let names = tiff_paths(preview, info)
+    let archive = zip.Archive.new()
+    // PNG is already compressed. Move it into the archive without another copy.
+    let png = encode_png(preview, rgba, width, height, roi)?
+    let entry = zip.Entry {
+        path: preview, method: .Stored, crc32: std.hash.crc32(png.view_of()),
+        uncompressed_size: png.len(), raw_compressed: move png,
+    }
+    if (try archive.put_entry(move entry)).is_err() {
+        fail ProcessingError { message: "Cannot add the PNG to the ZIP archive." }
+    }
+    for channel in 0..frame.channels {
+        let tiff = encode_tiff(frame, info, channel, roi)?
+        if (try archive.put(names[channel], tiff.view_of(), .Deflated)).is_err() {
+            fail ProcessingError { message: "Cannot add ${names[channel]} to the ZIP archive." }
+        }
+    }
+    zip.Archive.to_bytes(archive)
+}
+
+priv fn save_still_set(path: str, info: Info, frame: Frame, rgba: Vec<u8>, width: u64, height: u64,
+                      roi: Roi, png: bool, tiffs: bool) -> u64
+    needs { std.sys.Fs } fails { ProcessingError } {
+    if tiffs && (frame.channels == 0 || frame.channels != info.channels.len() ||
+        frame.width != info.width || frame.height != info.height) {
+        fail ProcessingError { message: "The raw plane does not match the active document." }
+    }
+    // The combined export has one destination. No loose siblings participate
+    // in its overwrite checks or rollback.
+    let paths: Vec<str> = if png { [path.clone()] } else if tiffs { tiff_paths(path, info) } else { Vec.new<str>() }
+    let batch = begin_export(paths)?
+    defer discard_export(batch)
+    if png {
+        let bytes = if tiffs { encode_zip(path, info, frame, rgba, width, height, roi)? }
+            else { encode_png(path, rgba, width, height, roi)? }
+        write_image(batch.files[0].staged, bytes.view_of())?
+    } else {
+        for channel in 0..frame.channels {
+            let buffer = encode_tiff(frame, info, channel, roi)?
+            write_image(batch.files[channel].staged, buffer.view_of())?
+        }
+    }
+    publish_export(mut batch)?
+    paths.len()
+}

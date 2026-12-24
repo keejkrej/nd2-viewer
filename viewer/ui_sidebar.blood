@@ -1,0 +1,374 @@
+namespace viewer
+
+pub const ROW_WIDTH: f32 = SIDEBAR_WIDTH - 2.0 * GAP_XL
+priv const COMPACT_HEIGHT: f32 = 720.0
+
+pub fn sidebar(s: State, mut v: ui.View<Msg>) {
+    let compact = v.height() < COMPACT_HEIGHT
+    v.scroll("sidebar", ui.Box {
+        w: .Fixed(SIDEBAR_WIDTH), h: .Fill, pad: ui.Insets.xy(GAP_XL, if compact { GAP_M } else { GAP_XL }),
+        gap: if compact { GAP_S } else { GAP_L }, style: fill(mut v, INSPECTOR_BG),
+    }) { mut v =>
+        if has_spatial_axis(s) {
+            v.col("position", ui.Box { gap: if compact { GAP_XS } else { GAP_S } }) { mut v =>
+                for i in 0..s.doc.info.axes.len() {
+                    if i != s.time_axis && s.doc.info.axes[i].size > 1 { draw_axis(s, mut v, i) }
+                }
+            }
+            line(mut v, "position-end")
+        }
+        v.col("channels", ui.Box { gap: if compact { GAP_XS } else { GAP_S } }) { mut v =>
+            v.row("title", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                label(mut v, "title", "Channels", TYPE_SECTION, INK, true)
+                v.space()
+                if s.channels.len() > 1 {
+                    let all = if s.is_3d { s.volume_channels.all({ c => c.live }) } else { s.channels.all({ c => c.live }) }
+                    let any = if s.is_3d { s.volume_channels.any({ c => c.live }) } else { s.channels.any({ c => c.live }) }
+                    small_action(mut v, "auto", "Auto all", .AutoAll)
+                    live_toggle(mut v, "live", "Live all", .LiveAll, all, any && !all)
+                }
+            }
+            for i in 0..s.channels.len() {
+                if i > 0 { line(mut v, "channel-rule-$i") }
+                if s.is_3d {
+                    draw_channel(s.doc.info.channels[i], s.volume_channels[i], s.volume_charts[i], s.frame.floating, mut v, i)
+                } else {
+                    draw_channel(s.doc.info.channels[i], s.channels[i], s.charts[i], s.frame.floating, mut v, i)
+                }
+            }
+        }
+        if s.doc.info.dx > 0.0 || s.doc.info.dy > 0.0 || s.doc.info.dz > 0.0 {
+            line(mut v, "calibration-start")
+            v.col("calibration", ui.Box { gap: if compact { GAP_XS } else { GAP_S } }) { mut v =>
+                label(mut v, "title", "Calibration", TYPE_SECTION, INK, true)
+                let dx = s.doc.info.dx
+                let dy = s.doc.info.dy
+                let dz = s.doc.info.dz
+                if dx > 0.0 && dx == dy { spacing(mut v, "Pixel size", dx) }
+                else {
+                    if dx > 0.0 { spacing(mut v, "X pixel size", dx) }
+                    if dy > 0.0 { spacing(mut v, "Y pixel size", dy) }
+                }
+                if dz > 0.0 && s.z_axis < s.coords.len() { spacing(mut v, "Z spacing", dz) }
+            }
+        }
+    }
+}
+
+priv fn spacing(mut v: ui.View<Msg>, name: str, value: f64) {
+    v.row(name, ui.Box { align: .Center }) { mut v =>
+        label(mut v, "name", name, TYPE_BODY, MUTED, false)
+        v.space()
+        let length = if value < 0.1 { "${decimal(value * 1000.0)} nm" } else { "${decimal(value)} µm" }
+        mono(mut v, "value", length, TYPE_NOTE, INK)
+    }
+}
+
+priv fn has_spatial_axis(s: State) -> bool {
+    for i in 0..s.doc.info.axes.len() {
+        if i != s.time_axis && s.doc.info.axes[i].size > 1 { return true }
+    }
+    false
+}
+
+pub fn shown_coordinate(s: State, i: u64) -> u64 {
+    if s.pending_axis == i { return s.pending_coord }
+    // Playback identifies the frame on screen while its successor decodes.
+    if s.playing && i == s.time_axis { return s.coords[i] }
+    if i < s.deferred_coords.len() { return s.deferred_coords[i] }
+    if i < s.requested_coords.len() { return s.requested_coords[i] }
+    s.coords[i]
+}
+
+// Time and spatial coordinates use the same field and drag mapping. The
+// playback bar remains mounted when the inspector is hidden.
+pub fn coordinate_field(s: State, mut v: ui.View<Msg>, i: u64, name: str, width: f32) {
+    let n = shown_coordinate(s, i)
+    let value = if s.edit_axis == i && s.pending_axis != i { s.edit_value.clone() } else { "$n" }
+    let time = i == s.time_axis
+    v.field("value", name, value, field_spec(mut v, .Fixed(width))) { move text => .Coordinate(i, move text) }
+    v.on_input { move e =>
+        match e.kind {
+            .Focus => .Send(if time { .TimeFocus(true) } else { .CoordinateFocus(true) })
+            .Blur => .Send(if time { .TimeFocus(false) } else { .CoordinateFocus(false) })
+            .Key { key: .Space, .. } => .Take
+            _ => .Pass
+        }
+    }
+}
+
+pub fn axis_track(mut v: ui.View<Msg>, i: u64, n: u64, last: u64, width: f32) {
+    let travel = (width - THUMB).max(1.0)
+    let left = THUMB / 2.0
+    let pos = travel * n.to_f32() / last.to_f32().max(1.0)
+    v.col("track", ui.Box { w: .Fixed(width), h: .Fixed(H_SEGMENT) }) { mut v =>
+        v.on_drag { event => .Some(.Slide(i, event)) }
+        // Marks denote actual positions, thinning dense series by integer steps.
+        let max_marks = (travel / 9.0).max(1.0).to_u64()
+        let step = (last.saturating_sub(1) / max_marks) + 1
+        for tick in 0..=(last / step) {
+            let x = (left + travel * (tick * step).to_f32() / last.to_f32().max(1.0)).round()
+            let height = if tick % 5 == 0 { 5.0 } else { 3.0 }
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, 19.0, 1.0, height), fill: rgb(TRACK) })
+        }
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left, 10.0, travel, 3.0), fill: rgb(TRACK), radius: 1.5 })
+        if pos > 0.0 {
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left, 10.0, pos, 3.0), fill: rgb(TRACK_FILL), radius: 1.5 })
+        }
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect.new(pos, 11.5 - left, THUMB, THUMB), fill: rgb(THUMB_INK), radius: left,
+        })
+    }
+}
+
+priv fn draw_axis(s: State, mut v: ui.View<Msg>, i: u64) {
+    let a = s.doc.info.axes[i]
+    let locked = s.is_3d && i == s.z_axis
+    let last = a.size - 1
+    let n = shown_coordinate(s, i)
+    let digits = "$last".len().to_f32()
+    let width = (20.0 + 8.0 * digits).clamp(52.0, 76.0)
+    let maximum = shorten("/ $last", 12)
+    let available = ROW_WIDTH - 2.0 * H_CONTROL - width - 6.0 * GAP_XS
+                    - v.measure_text(maximum, ui.Font.sized(TYPE_NOTE, ui.FACE_TABULAR_MONO))
+    let name = if a.kind == "z" { if !locked && available < 58.0 { "Z" } else { "Z plane" } } else { a.name.clone() }
+    let title = fit_title(mut v, name, if locked { 92.0 } else { available.max(16.0) }, TYPE_SECTION, true)
+    v.col("axis-$i", ui.Box { gap: 2.0 }) { mut v =>
+        v.row("selection", ui.Box { align: .Center, gap: GAP_XS }) { mut v =>
+            label(mut v, "name", title, TYPE_SECTION, INK, true)
+            v.space()
+            if locked {
+                symbol(mut v, "lock", "square.3.layers.3d", "≡", TYPE_BODY, MUTED)
+                label(mut v, "stack", "All ${a.size} planes", TYPE_BODY, MUTED, false)
+            } else {
+                icon_action(mut v, "prev", ActionIcon { name: "chevron.left", fallback: "‹" },
+                            .Navigate(i, false), INK, n > 0)
+                coordinate_field(s, mut v, i, name, width)
+                mono(mut v, "max", maximum, TYPE_NOTE, MUTED)
+                v.describe(0, "Maximum index $last")
+                icon_action(mut v, "next", ActionIcon { name: "chevron.right", fallback: "›" },
+                            .Navigate(i, true), INK, n < last)
+            }
+        }
+        if !locked { axis_track(mut v, i, n, last, ROW_WIDTH) }
+    }
+}
+
+// A labelled native button remains the sole pointer and keyboard target.
+// The small chip and selection mark only supply its artwork.
+pub fn tint_button(mut v: ui.View<Msg>, key: str, title: str, color: u32, move msg: Msg, selected: bool) {
+    v.stack(key, ui.Box.fixed(H_SEGMENT, H_SEGMENT)) { mut v =>
+        let style = v.style(ui.Style {
+            font: ui.Font.sized(0.0, ui.FACE_REGULAR), border: .Some(if selected { rgb(INK) } else { ui.Color.clear() }),
+            hover_border: .Some(rgb(MUTED)), ..hit_control(false)
+        })
+        button(mut v, "action", title, .Fill, .Fill, style, move msg)
+        if selected { v.describe(ui.SELECTED, title) }
+        v.row("overlay", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            let chip = v.style(ui.Style {
+                bg: .Some(rgb(color)), radius: 4.0, border_w: 1.0, border: .Some(rgba(SWATCH_EDGE, 0.72)),
+            })
+            v.row("color", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), align: .Center, justify: .Center, style: chip }) { mut v =>
+                if selected {
+                    let mark = if luminance(color) > 0.179 { OVERLAY_BG } else { OVERLAY_INK }
+                    symbol(mut v, "selected", "checkmark", "✓", TYPE_NOTE, mark)
+                    v.decorative()
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_channel(info: ChannelInfo, c: Channel, chart: Histogram, floating: bool, mut v: ui.View<Msg>, i: u64) {
+    let compact = v.height() < COMPACT_HEIGHT
+    let trace_h: f32 = if compact { 30.0 } else { 40.0 }
+    v.col("channel-$i", ui.Box { gap: if compact { 1.0 } else { GAP_XS } }) { mut v =>
+        let hovering = v.hover_within(v.scope_id().child("histogram"))
+        v.row("line", ui.Box { gap: GAP_XS, align: .Center }) { mut v =>
+            tint_button(mut v, "swatch", "Change ${info.name} color", c.color, .Tint(i), false)
+            let room = if hovering { ROW_WIDTH - 180.0 } else { ROW_WIDTH - 100.0 }
+            let title = fit_title(mut v, info.name, room, TYPE_BODY, true)
+            let style = v.style(ui.Style {
+                font: ui.Font.sized(TYPE_BODY, ui.FACE_SEMIBOLD), color: .Some(rgb(if c.enabled { INK } else { MUTED })),
+                hover_color: .Some(rgb(ACCENT)), text_align: .Some(.Left), bg: .Some(ui.Color.clear()),
+                pad: ui.Insets.xy(0.0, 1.0),
+            })
+            button(mut v, "name", title, .Hug, .Fixed(H_SEGMENT), style, .ShowChannel(i))
+            v.describe(if c.enabled { ui.CHECKED } else { 0 }, if c.enabled { "Visible" } else { "Hidden" })
+            v.space()
+            if hovering { label(mut v, "hint", "Adjust levels", TYPE_NOTE, ACCENT, false) }
+            let eye = if c.enabled { ActionIcon { name: "eye", fallback: "●" } }
+                      else { ActionIcon { name: "eye.slash", fallback: "○" } }
+            icon_action(mut v, "show", eye, .ShowChannel(i), if c.enabled { INK } else { DIM }, true, false, true)
+            icon_action(mut v, "tune", ActionIcon { name: "slider.horizontal.3", fallback: "☰" },
+                        .Tune(i), MUTED, true, false, true)
+        }
+        let style = histogram_style(mut v)
+        v.stack("histogram", ui.Box { w: .Fixed(ROW_WIDTH), h: .Fixed(trace_h), style }) { mut v =>
+            let tint = if c.enabled { c.color } else { DIM }
+            plot_histogram(mut v, chart, floating, tint, trace_h, c.low, c.high, .Overview)
+            let action_style = v.style(ui.Style {
+                font: ui.Font.sized(0.0, ui.FACE_REGULAR), radius: 4.0, bg: .Some(ui.Color.clear()),
+                border_w: 1.0, border: .Some(ui.Color.clear()), hover_border: .Some(rgb(EDGE)),
+            })
+            button(mut v, "action", "Adjust ${info.name} levels", .Fill, .Fill, action_style, .Tune(i))
+        }
+        contrast_row(mut v, i, info.name, c)
+    }
+}
+
+priv fn contrast_actions(mut v: ui.View<Msg>, i: u64, name: str, live: bool) {
+    let auto = v.style(ui.Style {
+        font: ui.Font.sized(TYPE_NOTE, ui.FACE_SEMIBOLD), color: .Some(rgb(MUTED)), hover_color: .Some(rgb(INK)),
+        ..hit_control(false)
+    })
+    button(mut v, "auto", "Auto", .Fixed(44.0), .Fixed(H_SEGMENT), auto, .AutoChannel(i))
+    v.describe(0, "Auto contrast for $name")
+    live_check(mut v, "live", "Live", .LiveChannel(i), live)
+}
+
+priv fn contrast_row(mut v: ui.View<Msg>, i: u64, name: str, c: Channel) {
+    let (lo, hi) = intensity_bounds(c.low, c.high)
+    let font = ui.Font.sized(TYPE_NOTE, ui.FACE_TABULAR_MONO)
+    let ink = if c.enabled { INK } else { MUTED }
+    let available = ROW_WIDTH - 116.0
+    let width = v.measure_text(lo, font).max(v.measure_text(hi, font)) + 2.0
+    v.row("contrast", ui.Box { gap: GAP_XS, align: .Center }) { mut v =>
+        if v.measure_text("$lo – $hi", font) <= available {
+            let style = v.style(ui.Style {
+                font, text_align: .Some(.Left), hover_color: .Some(rgb(ACCENT)), bg: .Some(ui.Color.clear()),
+                pad: ui.Insets.xy(0.0, 1.0), color: .Some(rgb(ink)),
+            })
+            button(mut v, "range", "$lo – $hi", .Hug, .Fixed(H_SEGMENT), style, .Tune(i))
+            v.describe(0, "Black level $lo, white level $hi")
+        } else {
+            // Native buttons flatten line breaks. Keep a single named target
+            // and draw the full numeric strings on separate lines above it.
+            v.stack("range", ui.Box.fixed(width, 34.0)) { mut v =>
+                let style = v.style(ui.Style { font: ui.Font.sized(0.0, ui.FACE_REGULAR), ..hit_control(false) })
+                button(mut v, "action", "Black level $lo, white level $hi", .Fill, .Fill, style, .Tune(i))
+                v.col("values", ui.Box { h: .Fill, justify: .Center }) { mut v =>
+                    v.decorative()
+                    mono(mut v, "low", lo, TYPE_NOTE, ink)
+                    mono(mut v, "high", hi, TYPE_NOTE, ink)
+                }
+            }
+        }
+        v.space()
+        if width > available {
+            v.col("actions", ui.Box { w: .Hug, align: .End }) { mut v => contrast_actions(mut v, i, name, c.live) }
+        } else { contrast_actions(mut v, i, name, c.live) }
+    }
+}
+
+// Round broad ranges for scanning. Only the readout is compacted, the
+// editable fields always keep both original floating-point values.
+priv fn compact_level(value: f64, span: f64) -> str {
+    if value.abs() > 99999999.0 || (value != 0.0 && value.abs() < 0.001) { return intensity_label(value) }
+    if span >= 100.0 { return std.text.fmt_f64_fixed(value, 0) }
+    decimal(value)
+}
+
+pub fn intensity_bounds(low: f64, high: f64) -> (str, str) {
+    let lo = compact_level(low, high - low)
+    let hi = compact_level(high, high - low)
+    if lo == hi && low != high { return (intensity_text(low), intensity_text(high)) }
+    (move lo, move hi)
+}
+
+pub fn histogram_style(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(rgb(PLOT_BG)), radius: 4.0, border_w: 1.0, border: .Some(ui.Color.clear()),
+        hover_border: .Some(rgb(EDGE)), pressed_border: .Some(rgb(FOCUS)),
+    })
+}
+
+// The same measured endpoints drive the overview and the draggable editor.
+// A dark keyline separates the gates from even a fully white trace.
+priv fn gate_handle(mut v: ui.View<Msg>, x: f32, height: f32, high: bool, mode: HistogramMode) {
+    let tab = threshold_handle(x, ROW_WIDTH, height, high, mode)
+    let _ = v.paint_rect(ui.PaintRect { at: tab, fill: rgb(OVERLAY_BG), radius: 2.0 })
+    let _ = v.paint_rect(ui.PaintRect {
+        at: ui.Rect.new(tab.x + 1.0, tab.y + 1.0, tab.w - 2.0, tab.h - 2.0), fill: rgb(PLOT_HANDLE), radius: 1.0,
+    })
+    if !high {
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect.new(tab.x + 2.0, tab.y + 2.0, tab.w - 4.0, tab.h - 4.0), fill: rgb(OVERLAY_BG),
+        })
+    }
+}
+
+priv fn histogram_trace(mut v: ui.View<Msg>, key: str, heights: Vec<f32>, height: f32, color: u32, weight: f32) {
+    // At most 256 bins, keeping within the per-canvas stroke budget.
+    let spacing = (ROW_WIDTH - 1.0) / (heights.len() - 1).to_f32().max(1.0)
+    let baseline = height - 2.0
+    v.canvas_static(key, ui.Size { w: ROW_WIDTH, h: height }) { mut c =>
+        let ink = ui.canvas.StrokeStyle { width: weight, ink: rgb(color), caps: ui.CAP_ROUND }
+        for i in 1..heights.len() {
+            if heights[i - 1] == 0.0 && heights[i] == 0.0 { continue }
+            let x = (i - 1).to_f32() * spacing + 0.5
+            c.line(ui.canvas.Pt.new(x, baseline - heights[i - 1]), ui.canvas.Pt.new(x + spacing, baseline - heights[i]), ink)
+        }
+    }
+}
+
+// Input charts span the measured range in 256 bins. A narrow integer
+// domain can only occupy floor(i * 255 / span). Plot those exact sample
+// levels, including any genuinely unobserved values, at even intervals.
+pub fn histogram_heights(chart: Histogram, floating: bool, scale: f32) -> Vec<f32> {
+    if chart.bins.is_empty() { return [] }
+    let span = chart.max - chart.min
+    let count = if !floating && span >= 1.0 && span < chart.bins.len().to_f64() {
+        span.to_u64() + 1
+    } else { chart.bins.len() }
+    let peak = 1u64
+    for samples in chart.bins { peak = std.num.max(peak, samples) }
+    let heights = Vec.with_capacity<f32>(count)
+    for i in 0..count {
+        let j = i * (chart.bins.len() - 1) / std.num.max(1, count - 1)
+        // Square-root scaling keeps dim tails visible next to a dominant peak.
+        heights.push((chart.bins[j].to_f32() / peak.to_f32()).sqrt() * scale)
+    }
+    move heights
+}
+
+pub fn plot_histogram(mut v: ui.View<Msg>, chart: Histogram, floating: bool, color: u32,
+                      height: f32, low: f64, high: f64, mode: HistogramMode) {
+    if chart.bins.is_empty() { return }
+    let baseline = height - 2.0
+    let heights = histogram_heights(chart, floating, baseline - 2.0)
+    let spacing = (ROW_WIDTH - 1.0) / (heights.len() - 1).to_f32().max(1.0)
+    for i in 1..4u64 {
+        let x = ROW_WIDTH * i.to_f32() / 4.0
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, 0.0, 1.0, height), fill: rgb(PLOT_GRID) })
+    }
+    for i in 0..heights.len() {
+        let h = heights[i]
+        if h == 0.0 { continue }
+        let x = i.to_f32() * spacing + 0.5
+        let left = (x - spacing * 0.5).max(0.0)
+        let right = (x + spacing * 0.5).min(ROW_WIDTH)
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect.new(left, baseline - h, right - left, h), fill: rgba(color, PLOT_FILL_ALPHA),
+        })
+    }
+    // Outline very dark traces instead of changing the measured channel hue.
+    if luminance(color) < 0.10 { histogram_trace(mut v, "outline", heights, height, DIM, 2.5) }
+    histogram_trace(mut v, "trace", heights, height, color, 1.25)
+    v.col("gates", ui.Box.fixed(ROW_WIDTH, height)) { mut v =>
+        let black = histogram_x(low, chart, ROW_WIDTH)
+        let white = histogram_x(high, chart, ROW_WIDTH)
+        let ink = if mode == .Editor { PLOT_HANDLE } else { PLOT_GATE }
+        for x in [black, white] {
+            let left = (x - 1.0).clamp(0.0, ROW_WIDTH - 3.0)
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect.new(left, 0.0, 3.0, height), fill: rgba(OVERLAY_BG, OVERLAY_ALPHA),
+            })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, 0.0, 1.0, height), fill: rgb(ink) })
+        }
+        // Opposite edges keep both handles visible for subpixel windows.
+        gate_handle(mut v, black, height, false, mode)
+        gate_handle(mut v, white, height, true, mode)
+    }
+}

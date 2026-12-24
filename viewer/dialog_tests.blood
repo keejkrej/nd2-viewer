@@ -1,0 +1,171 @@
+namespace viewer
+
+test "metadata paging and keyboard search preserve source rows at minimum window size" {
+    let raw = ""
+    for i in 0..170u64 { raw.push("Channel $i\n") }
+    raw.push("Objective 60×\n")
+    let info = Info {
+        metadata: raw, width: 1024, height: 512, bits: 16, channels: [ChannelInfo { name: "GFP" }],
+        axes: [Axis { name: "Time", size: 20, kind: "time" }],
+    }
+    let s = State {
+        window_w: 920.0, window_h: 620.0, doc: Document { info }, coords: [1], time_axis: 0,
+        metadata: "Frame 1", path: "series_with_a_very_long_acquisition_name_and_a_unicode_objective_60×_023456789.nd2",
+    }
+    show_info(mut s, false)
+    let scene = ui.Scene.open<Msg>(512, s.window_w, s.window_h)
+    let shell = ui.FakeShell {}
+    let metrics = ui.OutlineText {}
+    scene.prefer(.Instant)
+    let _ = scene.step(s, mut shell, metrics)
+    let panel = ui.key("root").child("backdrop").child("information")
+    let .Some(rect) = scene.rect_of(panel) else { assert false; return }
+    assert rect.x >= 0.0 && rect.y >= 0.0 && rect.x + rect.w <= s.window_w && rect.y + rect.h <= s.window_h
+    let footer = panel.child("footer")
+    let next = footer.child("next").child("action")
+    scene.input(mut s, .Focus { id: next })
+    scene.input(mut s, .Key { key: .Enter })
+    assert s.info_page == 1
+    let _ = scene.step(s, mut shell, metrics)
+    let search = panel.child("tabs").child("search")
+    let field = search.child("filter")
+    scene.input(mut s, .Focus { id: field })
+    scene.input(mut s, .Commit { text: "objective", composed: false })
+    let _ = scene.step(s, mut shell, metrics)
+    assert s.info_page == 0 && s.info_rows == [170u64]
+    assert s.info_lines[170] == "Objective 60×" && scene.rect_of(next).is_none()
+    assert scene.focused() == field
+    scene.input(mut s, .Activate { id: search.child("clear") })
+    let _ = scene.step(s, mut shell, metrics)
+    assert s.info_search.is_empty() && s.info_rows.len() == 171
+    scene.input(mut s, .Activate { id: panel.child("tabs").child("scope").child("frame") })
+    let _ = scene.step(s, mut shell, metrics)
+    assert s.frame_info && s.info_lines == ["Frame 1"] && s.info_fragments.len() == 1
+    scene.input(mut s, .Activate { id: footer.child("done") })
+    assert s.dialog == .Closed && s.info_rows.is_empty() && s.info_fragments.is_empty()
+}
+
+test "metadata search matches across a wrap and keeps the full UTF-8 value" {
+    let line = ""
+    for _ in 0..90u64 { line.push("a") }
+    line.push("AcquisitionDateAndTime=")
+    for _ in 0..100u64 { line.push("60×") }
+    let s = State { metadata: "Unrelated\n$line\n" }
+    show_info(mut s, true)
+    filter_info(mut s, "acquisitiondateandtime")
+    assert s.info_rows == [1u64] && s.info_fragments.len() > 2
+    let visible = ""
+    for part in s.info_fragments {
+        assert part.row == 1 && part.end > part.begin && part.end - part.begin <= 95
+        let text = s.info_lines[part.row][part.begin..part.end]
+        if part.begin == 90 { assert text.starts_with("AcquisitionDateAndTime") }
+        visible.push(text)
+    }
+    assert visible == line && s.info_fragments[1].begin == 90
+    show_info(mut s, false)
+    assert s.info_lines.is_empty() && s.info_rows.is_empty() && s.info_fragments.is_empty()
+}
+
+test "metadata isolates matching elements in long single-line XML without losing source positions" {
+    let xml = "<Image>"
+    for i in 0..250u64 { xml.push("<Channel>Channel $i</Channel>") }
+    xml.push("<Objective>60×</Objective></Image>")
+    let s = State { metadata: xml.clone() }
+    show_info(mut s, true)
+    assert std.text.join(s.info_lines, "") == xml
+    turn_info_page(mut s, true)
+    assert s.info_page == 1
+    filter_info(mut s, "60×")
+    assert s.info_page == 0 && s.info_rows == [251u64] && s.info_fragments.len() == 1
+    assert s.info_lines[251] == "<Objective>60×</Objective>"
+    filter_info(mut s, "")
+    assert s.info_fragments[251].row == 251 && s.info_lines[251] == "<Objective>60×</Objective>"
+}
+
+test "export format labels identify selectable and unavailable formats at minimum width" {
+    let s = state_fixture()
+    resize_viewer(mut s, ui.Size { w: 920.0, h: 620.0 })
+    let w = ui.Scene.open<Msg>(512, s.window_w, s.window_h)
+    let shell = ui.FakeShell {}
+    let metrics = ui.OutlineText {}
+    w.prefer(.Instant)
+    let panel = ui.key("root").child("backdrop").child("export-panel")
+    let formats = panel.child("format").child("selector").child("formats")
+    let options = [
+        ("png", "PNG", ToolPage.Png), ("tiff", "TIFF", ToolPage.Tiff),
+        ("bundle", "ZIP", ToolPage.Bundle), ("movie", "MP4", ToolPage.Movie),
+    ]
+    tool_message(mut s, .Export)
+    let _ = w.step(s, mut shell, metrics)
+    assert s.tools.page == .Bundle
+    assert w.a11y.speak(panel.child("summary").child("files")).starts_with("1 PNG + 2 TIFFs, ")
+    for (key, label, page) in options {
+        let id = formats.child(key)
+        assert w.a11y.speak(id).starts_with("$label, button")
+        fixture_click(mut w, mut s, id)
+        let _ = w.step(s, mut shell, metrics)
+        assert s.tools.page == page && w.a11y.speak(id).ends_with(", selected")
+    }
+
+    tool_message(mut s, .Cancel)
+    s.is_3d = true
+    s.time_axis = std.u64.MAX
+    tool_message(mut s, .Export)
+    w.invalidate()
+    let _ = w.step(s, mut shell, metrics)
+    for (key, label, page) in options {
+        if page == .Png { continue }
+        let id = formats.child(key)
+        let spoken = w.a11y.speak(id)
+        assert spoken.starts_with("$label, ") && spoken.ends_with(", dimmed")
+        fixture_click(mut w, mut s, id)
+        assert s.tools.page == .Png
+    }
+}
+
+test "export area keeps Full and ROI visible and only permits a valid 2D crop" {
+    let panel = ui.key("root").child("backdrop").child("export-panel")
+    let areas = panel.child("area").child("region")
+    let full = areas.child("frame")
+    let crop = areas.child("crop")
+    let cancel = panel.child("footer").child("cancel")
+    let shell = ui.FakeShell {}
+    let metrics = ui.OutlineText {}
+    for (volume, drawn) in [(false, false), (false, true), (true, true)] {
+        let s = state_fixture()
+        resize_viewer(mut s, ui.Size { w: 920.0, h: 620.0 })
+        s.is_3d = volume
+        if drawn { s.roi = Roi { x: 1, y: 1, width: 5, height: 3 } }
+        for page in [ToolPage.Png, ToolPage.Movie] {
+            let w = ui.Scene.open<Msg>(512, s.window_w, s.window_h)
+            w.prefer(.Instant)
+            tool_message(mut s, .Export)
+            tool_message(mut s, .Page(page))
+            let _ = w.step(s, mut shell, metrics)
+            assert s.tools.page == page && !s.tools.crop
+            let bounds = fixture_rect(w, panel)
+            assert bounds.y >= 0.0 && bounds.y + bounds.h <= s.window_h
+            let spoken = w.a11y.speak(crop)
+            assert spoken.starts_with("ROI, ")
+            w.input(mut s, .Focus { id: cancel })
+            w.input(mut s, .Key { key: .Tab, mods: ui.Mods { shift: true } })
+            if volume || !drawn {
+                assert w.a11y.speak(full.child("caption")).starts_with("Full, ")
+                assert spoken.ends_with(", dimmed") && w.focused() != crop
+                fixture_click(mut w, mut s, crop)
+                w.input(mut s, .Activate { id: crop })
+                assert !s.tools.crop
+            } else {
+                assert w.a11y.speak(full).starts_with("Full, button") && w.focused() == crop
+                w.input(mut s, .Key { key: .Space })
+                let _ = w.step(s, mut shell, metrics)
+                assert s.tools.crop && export_size(s) == (5u64, 3u64)
+                let size = w.a11y.speak(panel.child("summary").child("size"))
+                assert size.contains("(padded)") == (page == .Movie)
+                fixture_click(mut w, mut s, full)
+                assert !s.tools.crop && export_size(s) == (8u64, 4u64)
+            }
+            tool_message(mut s, .Cancel)
+        }
+    }
+}

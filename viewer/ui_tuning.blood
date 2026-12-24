@@ -1,0 +1,132 @@
+namespace viewer
+
+priv fn tune_label(mut v: ui.View<Msg>, title: str, field: TuneField, width: ui.Sizing) {
+    v.row("label", ui.Box { w: width, gap: 6.0, align: .Center }) { mut v =>
+        if field is .Low | .High {
+            let mark = v.style(ui.Style {
+                bg: .Some(rgb(if field == .Low { OVERLAY_BG } else { PLOT_HANDLE })),
+                border_w: 1.0, border: .Some(rgb(PLOT_HANDLE)), radius: 1.5,
+            })
+            v.rect("point", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: mark })
+        }
+        label(mut v, "title", title, TYPE_NOTE, MUTED, false)
+    }
+}
+
+priv fn tune_field(mut v: ui.View<Msg>, key: str, title: str, field: TuneField, value: str, wide: bool = false) {
+    if wide {
+        v.row(key, ui.Box { gap: GAP_XS, align: .Center }) { mut v =>
+            tune_label(mut v, if field == .Low { "Black" } else { "White" }, field, .Fixed(54.0))
+            v.field("input", title, value, field_spec(mut v, .Fill)) { move text => .TuneField(field, move text) }
+        }
+    } else {
+        v.col(key, ui.Box { gap: 5.0 }) { mut v =>
+            tune_label(mut v, title, field, .Fill)
+            v.field("input", title, value, field_spec(mut v, .Fill)) { move text => .TuneField(field, move text) }
+        }
+    }
+}
+
+priv fn threshold_bound(mut v: ui.View<Msg>, name: str, value: str) {
+    v.row(name, ui.Box { align: .Center }) { mut v =>
+        label(mut v, "title", name, TYPE_NOTE, MUTED, false)
+        v.space()
+        mono(mut v, "value", value, TYPE_NOTE, INK)
+    }
+}
+
+priv fn threshold_chart(t: Tuning, floating: bool, color: u32, mut v: ui.View<Msg>) {
+    v.col("plot", ui.Box { gap: 6.0 }) { mut v =>
+        let style = histogram_style(mut v)
+        let height = if v.height() < 700.0 { 92.0 } else { 132.0 }
+        v.stack("chart", ui.Box { w: .Fixed(ROW_WIDTH), h: .Fixed(height), style }) { mut v =>
+            v.on_drag { event => .Some(.ThresholdDrag(event)) }
+            v.describe(0, "Drag to adjust black and white levels")
+            plot_histogram(mut v, t.chart, floating, color, height, t.marker_low, t.marker_high, .Editor)
+        }
+        let (lo, hi) = intensity_bounds(t.chart.min, t.chart.max)
+        let pair = v.measure_text("$lo  $hi", ui.Font.sized(TYPE_NOTE, ui.FACE_TABULAR_MONO))
+        if pair > ROW_WIDTH {
+            v.col("bounds", ui.Box { gap: 2.0 }) { mut v =>
+                threshold_bound(mut v, "Minimum", lo)
+                threshold_bound(mut v, "Maximum", hi)
+            }
+        } else {
+            v.row("bounds", ui.Box { align: .Center }) { mut v =>
+                mono(mut v, "min", lo, TYPE_NOTE, MUTED)
+                v.space()
+                if pair < ROW_WIDTH - 112.0 {
+                    label(mut v, "hint", "Drag to set levels", TYPE_NOTE, MUTED, false)
+                    v.space()
+                }
+                mono(mut v, "max", hi, TYPE_NOTE, MUTED)
+            }
+        }
+    }
+}
+
+priv fn color_row(s: State, color: u32, mut v: ui.View<Msg>) {
+    let original = s.doc.info.channels[s.tuning.index].color
+    let palette: Vec<u32> = [original]
+    for tone in [0xffffffu32, 0xff4343, 0xff9d24, 0xffed00, 0x00ff00, 0x00ffff, 0x4585ff, 0xba7eff, 0xff00ff] {
+        if tone != original { palette.push(tone) }
+    }
+    v.row("palette", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+        for i in 0..palette.len() {
+            let tone = palette[i]
+            let hint = if i == 0 { "Original color" } else { "#${std.text.fmt_hex_u64_upper(tone.to_u64(), 6)}" }
+            tint_button(mut v, "swatch-$i", hint, tone, .SetTint(tone), tone == color)
+        }
+    }
+}
+
+pub fn tune_panel(s: State, mut v: ui.View<Msg>) {
+    let t = s.tuning
+    let c = active_channel(s, t.index)
+    // Use exactly the inspector footprint. A contrast edit should leave the
+    // specimen unobscured, including at the minimum supported window size.
+    v.col("tuning", ui.Box {
+        w: .Fixed(SIDEBAR_WIDTH), h: .Fill, pad: ui.Insets.all(GAP_XL),
+        gap: if v.height() < 700.0 { GAP_M } else { GAP_L }, style: fill(mut v, INSPECTOR_BG),
+    }) { mut v =>
+        v.describe_dialog()
+        v.row("header", ui.Box { align: .Center, gap: GAP_XS }) { mut v =>
+            let title = fit_title(mut v, s.doc.info.channels[t.index].name, ROW_WIDTH - 136.0, TYPE_SECTION, true)
+            label(mut v, "title", title, TYPE_SECTION, INK, true)
+            v.space()
+            small_action(mut v, "auto", "Auto", .AutoChannel(t.index))
+            live_toggle(mut v, "live", "Live", .LiveChannel(t.index), c.live)
+        }
+        threshold_chart(t, s.frame.floating, c.color, mut v)
+        let font = ui.Font.sized(TYPE_BODY, ui.FACE_REGULAR)
+        let room = (ROW_WIDTH - GAP_M) / 2.0 - 2.0 * GAP_S
+        if v.measure_text(t.low, font).max(v.measure_text(t.high, font)) > room {
+            v.col("window", ui.Box { gap: GAP_XS }) { mut v =>
+                tune_field(mut v, "low", "Black level", .Low, t.low, true)
+                tune_field(mut v, "high", "White level", .High, t.high, true)
+            }
+        } else {
+            v.row("window", ui.Box { gap: GAP_M }) { mut v =>
+                tune_field(mut v, "low", "Black level", .Low, t.low)
+                tune_field(mut v, "high", "White level", .High, t.high)
+            }
+        }
+        v.row("percentiles", ui.Box { gap: GAP_M }) { mut v =>
+            tune_field(mut v, "lower", "Lower percentile", .LowPct, t.low_pct)
+            tune_field(mut v, "upper", "Upper percentile", .HighPct, t.high_pct)
+        }
+        v.row("display", ui.Box { gap: GAP_M }) { mut v =>
+            tune_field(mut v, "gain", "Gain", .Gain, t.gain)
+            tune_field(mut v, "hex", "Color (hex)", .Color, t.color)
+        }
+        color_row(s, c.color, mut v)
+        if !t.problem.is_empty() { v.text_box("message", t.problem, .Fill, .Hug, type_style(mut v, TYPE_NOTE, WARNING, false)) }
+        v.space()
+        line(mut v, "divider")
+        v.row("footer", ui.Box { gap: GAP_S, justify: .End }) { mut v =>
+            action(mut v, "cancel", "Cancel", .Escape, false)
+            if t.problem.is_empty() { action(mut v, "save", "Apply", .ApplyTune, true) }
+            else { inactive_action(mut v, "save", "Apply") }
+        }
+    }
+}

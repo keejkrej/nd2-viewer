@@ -1,0 +1,406 @@
+namespace viewer
+
+fn state_fixture() -> State {
+    let info = Info {
+        width: 8, height: 4, bits: 16, storage_bits: 16,
+        axes: [Axis { name: "Time", size: 7, kind: "time" }, Axis { name: "Z", size: 4, kind: "z" }],
+        channels: [ChannelInfo { name: "green", color: 0x00ff00 }, ChannelInfo { name: "red", color: 0xff0000 }],
+        dx: 0.5, dy: 0.5, dz: 2.0, metadata: "{\"series\":\"β cells\",\"objective\":\"60×\"}",
+    }
+    let frame = Frame { width: 8, height: 4, channels: 2 }
+    for i in 0..32u64 {
+        frame.pixels.push((i * 20).to_u16())
+        frame.pixels.push((800 - i * 10).to_u16())
+    }
+    let channels = default_channels(info)
+    auto_frame(frame, mut channels, true)
+    let charts: Vec<Histogram> = [histogram(frame, 0), histogram(frame, 1)]
+    let volume_charts = charts.clone()
+    let volume_channels = channels.clone()
+    let volume = Volume { planes: [frame.clone(), frame.clone(), frame.clone(), frame.clone()] }
+    let pixels = render_frame(frame, channels)
+    let s = State {
+        doc: Document { info, handle: 1 }, frame, channels, charts, volume, volume_channels, volume_charts,
+        coords: [2, 0], z_axis: 1, time_axis: 0, path: "trial.nd2", pixel_width: 8, pixel_height: 4,
+        pixels, image: ui.ImageId.external(ui.ExternalSlot { raw: 1 }),
+    }
+    resize_viewer(mut s, ui.Size { w: INITIAL_WIDTH, h: INITIAL_HEIGHT })
+    fit_image(mut s)
+    move s
+}
+
+test "launch parsing and coordinate bounds reject ambiguous or invalid selections" {
+    let args: Vec<str> = ["--mode", "detail", "file.nd2", "--coords", "1,3", "--hide", "0,2", "--headless-render", "out.png"]
+    let opts = parse_launch(args)?
+    assert opts.path == "file.nd2" && opts.is_3d && opts.mode == .Detail
+    assert opts.coords == [1, 3] && opts.hide == [0, 2] && opts.frames > 0
+    assert (try parse_launch(["--unknown"])).is_err()
+    assert (try parse_launch(["--inspect"])).is_err()
+    assert (try parse_launch(["--coords", "-1", "file.nd2"])).is_err()
+    assert (try parse_launch(["--frames", "0"])).is_err()
+    assert (try parse_launch(["--headless-render", ""])).is_err()
+    assert (try parse_launch(["--headless-render", "file.nd2"])).is_err()
+    assert (try parse_launch(["file.nd2", "--headless-render", "file.nd2"])).is_err()
+    assert (try parse_launch(["--headless-render", "first.png", "--headless-render", "second.png"])).is_err()
+    assert (try parse_launch(["--headless-render", "a.png", "--frames", "1", "--frames", "2"])).is_err()
+    assert (try parse_launch(["--", "--headless-render", "file.nd2"])).is_err()
+    assert (try parse_launch(["--", "--headless-render"])).is_err()
+    assert (try parse_launch(["--headless-render", "file.png", "--inspect", "file.nd2"])).is_err()
+    assert parse_launch(["--", "./--headless-render"])?.path == "./--headless-render"
+    assert parse_launch(["--headless-render", "new.PNG"])?.screenshot == "new.PNG"
+    assert (try parse_launch(["one.czi", "two.nd2"])).is_err()
+    let s = state_fixture()
+    validate_coords(s.doc.info, opts.coords)?
+    assert (try validate_coords(s.doc.info, [0, 4])).is_err()
+    assert (try validate_coords(s.doc.info, [0])).is_err()
+    assert same_stack([2, 1], [2, 3], 1)
+    assert !same_stack([1, 2], [2, 2], 1)
+}
+
+test "reload refreshes the current plane and stack without resetting display or playback settings" {
+    provide { Reader } {
+        let s = state_fixture()
+        s.step = 3
+        s.fps = 24
+        s.roi = Roi { x: 1, y: 1, width: 3, height: 2 }
+        s.channels[0].enabled = false
+        s.volume_channels[1].color = 0x345678
+        s.camera = Camera { zoom: 1.7, mode: .Detail }
+        s.viewport.zoom = 7.0
+        s.viewport.dy = 8.0
+        let roi = s.roi
+        let camera = s.camera
+        update_viewer(mut s, .FileInfo)
+        update_viewer(mut s, .Reload)
+        assert s.busy && s.dialog == .Closed && s.info_lines.is_empty()
+        let request = move s.request
+        s.request = .None
+        let .Some(job) = request else { assert false; return }
+        assert job.doc.handle == s.doc.handle && job.path.is_empty() && job.coords == [2, 0]
+        assert job.channels == s.channels && job.volume_channels == s.volume_channels
+        let prepared = Prepared { job, frame: s.frame.clone(), metadata: "refreshed", rgba: s.pixels.clone() }
+        accept_selection(mut s, move prepared)
+        assert !s.busy && s.step == 3 && s.fps == 24 && s.metadata == "refreshed"
+        assert s.viewport.zoom == 7.0 && s.viewport.dy == 8.0 && s.camera == camera
+        assert s.roi == roi && s.volume.planes.is_empty()
+        s.is_3d = true
+        update_viewer(mut s, .Reload)
+        let .Some(stack) = s.request else { assert false; return }
+        assert stack.is_3d && stack.coords == [2, 0] && stack.camera == camera
+    }
+}
+
+test "projection uses the new aspect after a resize during a background load" {
+    provide { Reader, std.tasks.Tasks.Deterministic } {
+        let s = state_fixture()
+        let job = navigation_request(s, [2, 0], true)
+        let texture = prepare_volume(s.volume, s.volume_channels)
+        let prepared = Prepared { job, texture, frame: s.frame.clone(), volume: s.volume.clone() }
+        s.canvas_w = 120.0
+        s.canvas_h = 192.0
+        s.busy = true
+        accept_selection(mut s, move prepared)
+        assert s.is_3d && !s.busy && s.render && !s.interactive
+        render_selection(mut s)
+        assert s.pixel_width == 120 && s.pixel_height == 192 && s.pixels.len() == 120 * 192 * 4
+        assert s.upload && !s.render
+    }
+}
+
+test "inspector visibility changes the projection without resetting the plane magnification" {
+    let s = state_fixture()
+    let zoom = s.viewport.zoom
+    let width = s.canvas_w
+    update_viewer(mut s, .Inspector)
+    assert !s.inspector_visible && s.canvas_w == s.window_w && s.viewport.zoom == zoom
+    update_viewer(mut s, .View3D(true))
+    s.render = false
+    update_viewer(mut s, .Inspector)
+    assert s.inspector_visible && s.canvas_w == width && s.render && s.interactive
+}
+
+test "fit centers the acquired region on a sparse canvas once" {
+    let s = state_fixture()
+    s.frame.bounds = PlaneBounds { x: 5, y: 0, width: 2, height: 3 }
+    update_viewer(mut s, .Fit)
+    let z = s.viewport.zoom
+    let box = image_bounds(s)
+    assert (box.x + 6.0 * z - s.canvas_w / 2.0).abs() < 0.001
+    assert (box.y + 1.5 * z - s.canvas_h / 2.0).abs() < 0.001
+    assert (3.0 * z + 2.0 * GAP_L - s.canvas_h).abs() < 0.001
+    update_viewer(mut s, .Actual)
+    let actual = image_bounds(s)
+    assert s.viewport.zoom == 1.0
+    assert actual.x + 6.0 == s.canvas_w / 2.0 && actual.y + 1.5 == s.canvas_h / 2.0
+}
+
+test "changing a sparse scene follows its location in 2D and while viewing a stack" {
+    provide { Reader } {
+        let s = state_fixture()
+        s.doc.info.axes.push(Axis { name: "Scene", kind: "position", size: 2 })
+        s.coords.push(0)
+        let first = PlaneBounds { x: 0, y: 0, width: 3, height: 4 }
+        let second = PlaneBounds { x: 5, y: 0, width: 3, height: 4 }
+        s.frame.bounds = first
+        s.frame.scene_bounds = first
+        s.roi = Roi { x: 1, y: 0, width: 1, height: 2 }
+        fit_image(mut s)
+        let z = s.viewport.zoom
+        let job = navigation_request(s, [2, 0, 1], false)
+        let frame = s.frame.clone()
+        frame.scene_bounds = second
+        frame.bounds = second
+        accept_selection(mut s, Prepared { job, frame })
+        assert s.viewport.zoom == z && s.roi.width == 0 && s.notice.contains("ROI")
+        assert (image_bounds(s).x + 6.5 * z - s.canvas_w / 2.0).abs() < 0.001
+        // Time and Z may move an acquired tile within the same scene.
+        s.roi = Roi { x: 5, y: 1, width: 2, height: 1 }
+        s.viewport.dx += 12.0
+        let dx = s.viewport.dx
+        let next = navigation_request(s, [3, 1, 1], false)
+        let moving = s.frame.clone()
+        moving.bounds = PlaneBounds { x: 6, y: 1, width: 1, height: 2 }
+        accept_selection(mut s, Prepared { job: next, frame: moving })
+        assert s.viewport.dx == dx && s.viewport.zoom == z && s.roi.width == 2
+        s.is_3d = true
+        let volume = navigation_request(s, [3, 1, 0], true)
+        let other = s.frame.clone()
+        other.scene_bounds = first
+        other.bounds = first
+        accept_selection(mut s, Prepared { job: volume, frame: other })
+        assert s.is_3d
+        update_viewer(mut s, .View3D(false))
+        assert !s.is_3d && s.viewport.zoom == z
+        assert (image_bounds(s).x + 1.5 * z - s.canvas_w / 2.0).abs() < 0.001
+    }
+}
+
+test "navigation keeps the newest pending coordinate, defers playback and wraps by step" {
+    let s = state_fixture()
+    update_viewer(mut s, .Navigate(1, true))
+    assert s.busy && s.coords == [2, 0] && s.requested_coords == [2, 1]
+    update_viewer(mut s, .Navigate(1, true))
+    update_viewer(mut s, .Navigate(0, true))
+    assert s.deferred_coords == [3, 2] && s.requested_coords == [2, 1]
+    s.busy = false
+    s.request = .None
+    resume_selection(mut s)
+    assert s.requested_coords == [3, 2] && s.deferred_coords.is_empty()
+    let play = state_fixture()
+    play.step = 3
+    play.coords = [5, 2]
+    update_viewer(mut play, .Play)
+    advance_time(mut play, 123)
+    assert play.requested_coords == [0, 2] && play.next_frame == 100000123
+    advance_time(mut play, 123456789)
+    assert play.deferred_coords.is_empty()
+    update_viewer(mut play, .Play)
+    assert !play.playing
+}
+
+test "volume controls keep the plane and Z coordinate independent of camera and contrast" {
+    let s = state_fixture()
+    let original = s.channels.clone()
+    update_viewer(mut s, .View3D(true))
+    assert s.is_3d && !s.busy
+    update_viewer(mut s, .ShowChannel(0))
+    update_viewer(mut s, .Projection(.Detail))
+    update_viewer(mut s, .Zoom(2.0))
+    assert !s.volume_channels[0].enabled && s.camera.zoom == 2.0
+    assert s.channels == original
+    update_viewer(mut s, .Navigate(1, true))
+    assert s.request.is_none() && s.coords == [2, 0]
+    update_viewer(mut s, .Fit)
+    assert s.camera == (Camera { mode: .Detail })
+    update_viewer(mut s, .View3D(false))
+    assert !s.is_3d && s.channels == original
+    s.z_axis = std.u64.MAX
+    update_viewer(mut s, .View3D(true))
+    assert !s.is_3d
+}
+
+test "histogram marker previews defer the threshold commit until release and cancel rolls back" {
+    let s = state_fixture()
+    let original = s.channels[0]
+    update_viewer(mut s, .Tune(0))
+    assert s.dialog == .Tune
+    let e = ui.DragEvent {
+        kind: .Start, x: 10.0, y: 1.0, start_x: 10.0, start_y: 1.0, dx: 0.0, dy: 0.0,
+        rect: ui.Rect.new(0.0, 0.0, 100.0, 64.0),
+    }
+    update_viewer(mut s, .ThresholdDrag(e))
+    update_viewer(mut s, .ThresholdDrag(ui.DragEvent { kind: .Move, x: 25.0, ..e }))
+    assert s.tuning.marker_low == 155.0 && s.channels[0] == original && !s.render
+    update_viewer(mut s, .ThresholdDrag(ui.DragEvent { kind: .End, x: 25.0, ..e }))
+    assert s.channels[0].low == 155.0 && !s.channels[0].live && s.render
+    update_viewer(mut s, .TuneField(.Color, "#FEA123"))
+    assert s.channels[0].color == 0xfea123
+    update_viewer(mut s, .TuneField(.HighPct, "95"))
+    assert s.channels[0].high_pct == 95.0
+    update_viewer(mut s, .Escape)
+    assert s.dialog == .Closed && s.channels[0] == original
+}
+
+test "float thresholds round trip through tuning even for narrow ranges or tiny samples" {
+    let s = state_fixture()
+    for value in [1.0001f64, 1.0002f64, 1.2e-38f64, -8.3e-15f64, 3.402823e38f64] {
+        assert std.num.parse_f64(intensity_text(value))? == value
+    }
+    s.channels[0].low = 1.0001
+    s.channels[0].high = 1.0002
+    assert intensity_label(s.channels[0].low) != intensity_label(s.channels[0].high)
+    update_viewer(mut s, .Tune(0))
+    update_viewer(mut s, .TuneField(.Gain, "1.5"))
+    assert s.tuning.problem.is_empty() && s.channels[0].gain == 1.5
+    update_viewer(mut s, .ApplyTune)
+    assert s.dialog == .Closed && s.channels[0].low == 1.0001 && s.channels[0].high == 1.0002
+    s.channels[0].high = 753.0810000000638
+    update_viewer(mut s, .Tune(0))
+    assert s.tuning.high == "753.081"
+    update_viewer(mut s, .TuneField(.Low, "2"))
+    update_viewer(mut s, .ApplyTune)
+    assert s.channels[0].high == 753.0810000000638 && s.channels[0].low == 2.0
+}
+
+test "tuning keeps manual or percentile edits pending across invalid fields and supports rollback" {
+    let s = state_fixture()
+    let original = s.channels[0]
+    update_viewer(mut s, .Tune(0))
+    update_viewer(mut s, .TuneField(.Gain, ""))
+    update_viewer(mut s, .TuneField(.Low, "40"))
+    update_viewer(mut s, .TuneField(.High, "500"))
+    update_viewer(mut s, .ApplyTune)
+    assert s.dialog == .Tune && !s.tuning.problem.is_empty() && s.channels[0] == original
+    update_viewer(mut s, .TuneField(.Gain, "1.5"))
+    assert s.tuning.problem.is_empty() && s.channels[0].low == 40.0 && s.channels[0].high == 500.0
+    update_viewer(mut s, .ApplyTune)
+    let applied = s.channels[0]
+    assert s.dialog == .Closed && !applied.live && applied.gain == 1.5 && applied.low == 40.0
+
+    update_viewer(mut s, .Tune(0))
+    update_viewer(mut s, .TuneField(.Color, ""))
+    update_viewer(mut s, .TuneField(.Low, "60"))
+    update_viewer(mut s, .TuneField(.LowPct, "25"))
+    update_viewer(mut s, .TuneField(.HighPct, "75"))
+    assert s.channels[0] == applied
+    update_viewer(mut s, .SetTint(0x123456))
+    assert s.tuning.problem.is_empty() && s.channels[0].color == 0x123456
+    assert s.channels[0].low == 155.0 && s.channels[0].high == 465.0
+    update_viewer(mut s, .Escape)
+    assert s.channels[0] == applied && s.dialog == .Closed
+
+    update_viewer(mut s, .Tune(0))
+    update_viewer(mut s, .TuneField(.Gain, ""))
+    update_viewer(mut s, .TuneField(.HighPct, "75"))
+    update_viewer(mut s, .TuneField(.High, "400"))
+    update_viewer(mut s, .TuneField(.Gain, "2"))
+    update_viewer(mut s, .ApplyTune)
+    assert s.channels[0].high == 400.0 && s.channels[0].high_pct == 75.0 && !s.channels[0].live
+    assert s.channels[0].gain == 2.0 && s.channels[0].low == 40.0
+}
+
+test "a load during a gesture consumes a lost release and probes supersede save notices" {
+    let s = state_fixture()
+    let w = ui.Scene.open<Msg>(512, INITIAL_WIDTH, INITIAL_HEIGHT)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    w.prefer(.Instant)
+    let _ = w.step(s, mut shell, text)
+    let root = ui.key("root").child("window")
+    let box = fixture_rect(w, root.child("workspace").child("viewer").child("canvas"))
+    let x = box.x + box.w / 2.0
+    let y = box.y + box.h / 2.0
+    w.input(mut s, .Down { x, y })
+    assert s.viewport.drag == .Pan
+    update_viewer(mut s, .Navigate(0, true))
+    assert s.viewport.drag == .None && s.busy
+    w.input(mut s, .Up { x, y })
+    s.busy = false
+    s.notice = "Saved"
+    w.input(mut s, .Move { x: x + 30.0, y })
+    let _ = w.step(s, mut shell, text)
+    assert s.viewport.dx == 0.0 && !s.viewport.probe.is_empty()
+    assert w.rect_of(root.child("status").child("probe")).is_some()
+    assert w.rect_of(root.child("status").child("notice")).is_none()
+}
+test "metadata paging and elapsed labels handle Unicode and unavailable times" {
+    let s = state_fixture()
+    update_viewer(mut s, .FileInfo)
+    update_viewer(mut s, .InfoSearch("OBJeCTive"))
+    assert s.info_rows.len() == 1
+    assert s.info_lines[s.info_rows[0]].contains("60×")
+    update_viewer(mut s, .Dismiss)
+    assert s.info_lines.is_empty()
+    assert elapsed_label("{\"channels\":[{\"time\":{\"relativeTimeMs\":3672123.3}}]}") == "01:01:12.123"
+    assert elapsed_label("no metadata") == ""
+}
+
+fn fixture_rect(w: ui.Scene<Msg>, id: ui.Id) -> ui.Rect {
+    let .Some(r) = w.rect_of(id) else { assert false; return ui.Rect.zero() }
+    assert r.w > 0.0 && r.h > 0.0
+    r
+}
+
+fn fixture_click(mut w: ui.Scene<Msg>, mut s: State, id: ui.Id) {
+    let r = fixture_rect(w, id)
+    let x = r.x + r.w / 2.0
+    let y = r.y + r.h / 2.0
+    w.input(mut s, .Move { x, y })
+    w.input(mut s, .Down { x, y })
+    w.input(mut s, .Up { x, y })
+}
+
+test "native scene routes viewer gestures, channel clicks, modals and deferred slider commits" {
+    let s = state_fixture()
+    let w = ui.Scene.open<Msg>(512, INITIAL_WIDTH, INITIAL_HEIGHT)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    w.prefer(.Instant)
+    let _ = w.step(s, mut shell, text)
+    let root = ui.key("root").child("window")
+    let area = root.child("workspace")
+    let sidebar = area.child("sidebar")
+    let canvas = area.child("viewer").child("canvas")
+    let box = fixture_rect(w, canvas)
+    assert box.w == s.canvas_w && box.h == s.canvas_h
+    fixture_click(mut w, mut s, root.child("header").child("inspector"))
+    let _ = w.step(s, mut shell, text)
+    assert !s.inspector_visible && fixture_rect(w, canvas).w == INITIAL_WIDTH
+    fixture_click(mut w, mut s, root.child("header").child("inspector"))
+    let _ = w.step(s, mut shell, text)
+    assert s.inspector_visible && fixture_rect(w, canvas).w == box.w
+    let zoom = s.viewport.zoom
+    let x = box.x + box.w / 2.0
+    let y = box.y + box.h / 2.0
+    w.input(mut s, .Wheel { x, y, dy: -10.0 })
+    assert s.viewport.zoom > zoom
+    w.input(mut s, .Down { x, y })
+    w.input(mut s, .Move { x: x + 40.0, y: y + 14.0 })
+    w.input(mut s, .Up { x: x + 40.0, y: y + 14.0 })
+    assert s.viewport.dx == 40.0 && s.viewport.dy == 14.0
+    let _ = w.step(s, mut shell, text)
+    fixture_click(mut w, mut s, area.child("viewer").child("toolbar").child("roi"))
+    assert s.viewport.drawing
+    w.input(mut s, .Down { x: x - 90.0, y: y - 80.0 })
+    w.input(mut s, .Move { x: x + 120.0, y: y + 100.0 })
+    w.input(mut s, .Up { x: x + 120.0, y: y + 100.0 })
+    assert s.roi.width > 0 && s.roi.height > 0 && !s.viewport.drawing
+    let first = sidebar.child("channels").child("channel-0").child("line")
+    let _ = w.step(s, mut shell, text)
+    fixture_click(mut w, mut s, first.child("show"))
+    assert !s.channels[0].enabled
+    let _ = w.step(s, mut shell, text)
+    fixture_click(mut w, mut s, first.child("tune"))
+    assert s.dialog == .Tune
+    let _ = w.step(s, mut shell, text)
+    w.input(mut s, .Key { key: .Escape })
+    assert s.dialog == .Closed
+    let _ = w.step(s, mut shell, text)
+    let track = fixture_rect(w, sidebar.child("position").child("axis-1").child("track"))
+    let top = track.y + track.h / 2.0
+    w.input(mut s, .Down { x: track.x + 10.0, y: top })
+    w.input(mut s, .Move { x: track.x + track.w - 5.0, y: top })
+    assert s.pending_coord == 3 && !s.busy && s.request.is_none() && s.coords[1] == 0
+    w.input(mut s, .Up { x: track.x + track.w - 5.0, y: top })
+    assert s.pending_axis == std.u64.MAX && s.requested_coords == [2, 3] && s.busy
+}

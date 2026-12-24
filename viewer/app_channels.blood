@@ -1,0 +1,260 @@
+namespace viewer
+
+pub fn active_channel(s: State, i: u64) -> Channel {
+    if s.is_3d { s.volume_channels[i] } else { s.channels[i] }
+}
+
+priv fn set_channel(mut s: State, i: u64, channel: Channel) {
+    if s.is_3d { s.volume_channels[i] = channel }
+    else { s.channels[i] = channel }
+    redraw_image(mut s)
+}
+
+priv fn compute_window(s: State, index: u64, mut c: Channel) {
+    if s.is_3d { auto_volume_channel(s.volume, index, mut c) }
+    else { auto_frame_channel(s.frame, index, mut c) }
+}
+
+pub fn channel_message(mut s: State, msg: Msg) {
+    if msg is .AutoAll | .LiveAll {
+        let live = if s.is_3d { s.volume_channels.all({ c => c.live }) } else { s.channels.all({ c => c.live }) }
+        for i in 0..s.channels.len() {
+            let c = active_channel(s, i)
+            if msg is .LiveAll { c.live = !live }
+            if c.live || msg is .AutoAll { compute_window(s, i, mut c) }
+            set_channel(mut s, i, c)
+        }
+        return
+    }
+    let i = match msg {
+        .ShowChannel(i) | .LiveChannel(i) | .AutoChannel(i) => i
+        _ => return
+    }
+    if i >= s.channels.len() { return }
+    let c = active_channel(s, i)
+    if msg is .ShowChannel(_) { c.enabled = !c.enabled }
+    if msg is .LiveChannel(_) { c.live = !c.live }
+    if msg is .AutoChannel(_) || (msg is .LiveChannel(_) && c.live) { compute_window(s, i, mut c) }
+    set_channel(mut s, i, c)
+}
+
+pub fn intensity_text(value: f64) -> str {
+    // These strings are edited and parsed back. Rounding both ends of a
+    // narrow floating-point range can make a valid window impossible to apply.
+    let text = ""
+    std.text.push_f64_shortest_compact(mut text, value)
+    move text
+}
+
+pub fn intensity_label(value: f64) -> str {
+    let text = intensity_text(value)
+    if text.len() <= 11 { return move text }
+    std.text.fmt_f64_sci(value, 6)
+}
+
+priv fn auto_level_text(value: f64) -> str {
+    // Percentiles of integer samples can pick up harmless binary tails.
+    // For example, a level of 753.081 can arrive as 753.0810000000638.
+    if value.abs() >= 0.001 && value.abs() < 1.0e8 {
+        let rounded = (value * 1.0e6).round() / 1.0e6
+        if (rounded - value).abs() < 1.0e-9 { return intensity_text(rounded) }
+    }
+    intensity_text(value)
+}
+
+priv fn sync_thresholds(mut t: Tuning, c: Channel, floating: bool) {
+    t.marker_low = c.low
+    t.marker_high = c.high
+    t.pending_window = .Unchanged
+    t.edited_low = false
+    t.edited_high = false
+    let compact = c.live && !floating && c.high - c.low >= 1.0
+    t.low = if compact { auto_level_text(c.low) } else { intensity_text(c.low) }
+    t.high = if compact { auto_level_text(c.high) } else { intensity_text(c.high) }
+    // Cancelling a drag replaces unfinished level edits. Recheck the form
+    // without committing unrelated edits or hiding errors in other fields.
+    if !t.problem.is_empty() {
+        let candidate = c
+        let problem = validate_tuning(t, mut candidate)
+        t.problem = move problem
+    }
+}
+
+pub fn open_tune(mut s: State, i: u64) {
+    if i >= s.channels.len() { return }
+    let c = active_channel(s, i)
+    let chart = if s.is_3d { s.volume_charts[i].clone() } else { s.charts[i].clone() }
+    s.tuning = Tuning {
+        index: i, before: c, chart, low_pct: intensity_text(c.low_pct), high_pct: intensity_text(c.high_pct),
+        gain: intensity_text(c.gain), color: std.text.fmt_hex_u64_upper(c.color.to_u64(), 6),
+    }
+    sync_thresholds(mut s.tuning, c, s.frame.floating)
+    s.playing = false
+    s.dialog = .Tune
+}
+
+pub fn cancel_tune(mut s: State) {
+    let index = s.tuning.index
+    let before = s.tuning.before
+    set_channel(mut s, index, before)
+    s.tuning = Tuning {}
+    s.dialog = .Closed
+}
+
+priv fn parse_tint(text: str) -> Option<u32> {
+    let input = text.trim()
+    let start = if input.starts_with("#") { 1u64 } else { 0u64 }
+    if input.len() != 6 + start { return .None }
+    let raw = input[start..input.len()]
+    for i in 0..6u64 {
+        if !std.text.is_ascii_hexdigit(raw.byte(i)) { return .None }
+    }
+    let color = std.num.parse_u64_radix(raw, 16) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some(color.to_u32())
+}
+
+priv fn validate_tuning(t: Tuning, mut c: Channel) -> str {
+    let .Some(color) = parse_tint(t.color) else { return "Enter six hexadecimal digits." }
+    let gain = std.num.parse_f64(t.gain) ?? 0.0
+    if !(gain >= 0.01 && gain <= 100.0) { return "Gain must be between 0.01 and 100." }
+    let low_pct = std.num.parse_f64(t.low_pct) ?? -1.0
+    let high_pct = std.num.parse_f64(t.high_pct) ?? -1.0
+    if !(low_pct >= 0.0 && low_pct < high_pct && high_pct <= 100.0) {
+        return "Choose increasing percentiles from 0 to 100."
+    }
+    let manual = t.pending_window == .Manual
+    let lo = if manual && t.edited_low {
+        std.num.parse_f64(t.low) catch { std.Malformed { .. } => return "Enter the black level." }
+    } else { t.marker_low }
+    let hi = if manual && t.edited_high {
+        std.num.parse_f64(t.high) catch { std.Malformed { .. } => return "Enter the white level." }
+    } else { t.marker_high }
+    if !(lo.is_finite() && hi.is_finite() && hi > lo && (hi - lo).is_finite()) {
+        return "The white level must exceed the black level."
+    }
+    c.color = color
+    c.gain = gain
+    c.low_pct = low_pct
+    c.high_pct = high_pct
+    c.low = lo
+    c.high = hi
+    ""
+}
+
+// Commit the complete form only when it is valid. Keep the last requested
+// window operation across unrelated edits, e.g. while gain is temporarily
+// empty. The same path handles immediate previews and explicit Apply.
+priv fn apply_tuning(mut s: State) -> bool {
+    let index = s.tuning.index
+    let current = active_channel(s, index)
+    let c = current
+    let problem = validate_tuning(s.tuning, mut c)
+    s.tuning.problem = move problem
+    if !s.tuning.problem.is_empty() { return false }
+    if s.tuning.pending_window == .Manual {
+        c.live = false
+        s.tuning.marker_low = c.low
+        s.tuning.marker_high = c.high
+        s.tuning.pending_window = .Unchanged
+        s.tuning.edited_low = false
+        s.tuning.edited_high = false
+    } else if s.tuning.pending_window == .Percentiles {
+        compute_window(s, index, mut c)
+        sync_thresholds(mut s.tuning, c, s.frame.floating)
+    }
+    if c != current { set_channel(mut s, index, c) }
+    true
+}
+
+priv fn edit_tuning(mut s: State, field: TuneField, value: str) {
+    match field {
+        .Low => { s.tuning.low = value.clone(); s.tuning.edited_low = true }
+        .High => { s.tuning.high = value.clone(); s.tuning.edited_high = true }
+        .LowPct => s.tuning.low_pct = value.clone()
+        .HighPct => s.tuning.high_pct = value.clone()
+        .Color => s.tuning.color = value.clone()
+        .Gain => s.tuning.gain = value.clone()
+    }
+    if field is .Low | .High { s.tuning.pending_window = .Manual }
+    if field is .LowPct | .HighPct { s.tuning.pending_window = .Percentiles }
+    let _ = apply_tuning(mut s)
+}
+
+@derive(Copy, Eq)
+pub enum HistogramMode { Overview, Editor }
+
+pub fn histogram_x(value: f64, chart: Histogram, width: f32) -> f32 {
+    let fraction = if chart.max > chart.min { ((value - chart.min) / (chart.max - chart.min)).clamp(0.0, 1.0) } else { 0.0 }
+    (fraction.to_f32() * (width - 1.0)).round()
+}
+
+// Painting and hit testing use the same clamped tabs. A manual threshold
+// can legitimately lie beyond the current plane's intensity range.
+pub fn threshold_handle(x: f32, width: f32, height: f32, high: bool, mode: HistogramMode) -> ui.Rect {
+    let size = if mode == .Editor { 10.0 } else { 6.0 }
+    let left = (x - size / 2.0).clamp(0.0, (width - size).max(0.0))
+    ui.Rect.new(left, if high { 0.0 } else { height - size }, size, size)
+}
+
+priv fn hit_white_level(t: Tuning, e: ui.DragEvent, value: f64) -> bool {
+    let x = e.x - e.rect.x
+    let y = e.y - e.rect.y
+    let white = histogram_x(t.marker_high, t.chart, e.rect.w)
+    let black = histogram_x(t.marker_low, t.chart, e.rect.w)
+    if threshold_handle(white, e.rect.w, e.rect.h, true, .Editor).contains(x, y) { return true }
+    if threshold_handle(black, e.rect.w, e.rect.h, false, .Editor).contains(x, y) { return false }
+    (value - t.marker_high).abs() < (value - t.marker_low).abs()
+}
+
+priv fn drag_threshold(mut s: State, e: ui.DragEvent) {
+    let index = s.tuning.index
+    let c = active_channel(s, index)
+    if e.kind == .Cancel { sync_thresholds(mut s.tuning, c, s.frame.floating); return }
+    let low = s.tuning.chart.min
+    let high = s.tuning.chart.max
+    let span = high - low
+    if !(span > 0.0) { return }
+    let value = low + e.ratio_x().to_f64() * span
+    if e.kind == .Start {
+        s.tuning.selected_high = hit_white_level(s.tuning, e, value)
+    }
+    let gap = if s.frame.floating { span * 0.0001 } else { 1.0 }
+    let position = if s.frame.floating { value } else { value.round() }
+    if s.tuning.selected_high {
+        s.tuning.marker_high = position.max(c.low + gap)
+    } else {
+        s.tuning.marker_low = position.min(c.high - gap)
+    }
+    s.tuning.low = intensity_text(s.tuning.marker_low)
+    s.tuning.high = intensity_text(s.tuning.marker_high)
+    if e.kind != .End { return }
+    s.tuning.pending_window = .Manual
+    s.tuning.edited_low = true
+    s.tuning.edited_high = true
+    let _ = apply_tuning(mut s)
+}
+
+pub fn tune_message(mut s: State, msg: Msg) {
+    let index = s.tuning.index
+    match msg {
+        .TuneField(field, value) => edit_tuning(mut s, field, value)
+        .ThresholdDrag(event) => drag_threshold(mut s, event)
+        .SetTint(color) => edit_tuning(mut s, .Color, std.text.fmt_hex_u64_upper(color.to_u64(), 6))
+        .AutoChannel(i) if i == index => {
+            s.tuning.pending_window = .Percentiles
+            let _ = apply_tuning(mut s)
+        }
+        .LiveChannel(i) if i == index => {
+            if !apply_tuning(mut s) { return }
+            channel_message(mut s, msg)
+            let c = active_channel(s, index)
+            sync_thresholds(mut s.tuning, c, s.frame.floating)
+        }
+        .ApplyTune => {
+            if !apply_tuning(mut s) { return }
+            s.dialog = .Closed
+            s.tuning = Tuning {}
+        }
+        _ => {}
+    }
+}

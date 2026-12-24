@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>ND2 Viewer</title>
+  <defs>
+    <linearGradient id="housing" x1="0" y1="0" x2="0.35" y2="1">
+      <stop stop-color="#3f4146"/>
+      <stop offset=".48" stop-color="#232426"/>
+      <stop offset="1" stop-color="#101113"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#c1c5cd" stop-opacity=".55"/>
+      <stop offset="1" stop-color="#7a7d85" stop-opacity=".2"/>
+    </linearGradient>
+    <linearGradient id="section" x1=".1" y1=".05" x2=".8" y2="1">
+      <stop stop-color="#e6f0ff"/>
+      <stop offset=".6" stop-color="#bad7ff"/>
+      <stop offset="1" stop-color="#92bfff"/>
+    </linearGradient>
+    <linearGradient id="glass" x1="0" y1=".5" x2="1" y2=".5">
+      <stop stop-color="#7eb3ff" stop-opacity=".08"/>
+      <stop offset=".5" stop-color="#bad7ff" stop-opacity=".25"/>
+      <stop offset="1" stop-color="#7eb3ff" stop-opacity=".08"/>
+    </linearGradient>
+  </defs>
+  <path d="M512 102C684 102 767 102 832 146Q876 176 898 232C922 290 922 374 922 512S922 734 898 792Q876 848 832 878C767 922 684 922 512 922S257 922 192 878Q148 848 126 792C102 734 102 650 102 512S102 290 126 232Q148 176 192 146C257 102 340 102 512 102Z" fill="url(#housing)" stroke="url(#rim)" stroke-width="4"/>
+  <g stroke-linecap="round" stroke-linejoin="round" stroke-width="43">
+    <path d="M242 642 484 762Q512 776 540 762L782 642" fill="none" stroke="#427fe9"/>
+    <path d="M242 512 484 632Q512 646 540 632L782 512" fill="none" stroke="#7eb3ff"/>
+    <path d="M242 382 484 262Q512 248 540 262L782 382 540 502Q512 516 484 502Z" fill="url(#glass)" stroke="url(#section)"/>
+  </g>
+  <ellipse cx="512" cy="382" rx="69" ry="35" fill="#f0f5ff"/>
+</svg>

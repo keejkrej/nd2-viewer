@@ -1,0 +1,307 @@
+namespace viewer
+
+pub fn fill(mut v: ui.View<Msg>, color: u32) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(rgb(color)) })
+}
+
+pub fn panel_style(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(rgb(MODAL_BG)), border: .Some(rgb(OUTLINE)), border_w: 1.0, radius: R_PANEL,
+        shadow_alpha: 0.42, shadow_blur: 24.0, shadow_dy: 10.0, clip_children: true,
+    })
+}
+
+pub fn type_style(mut v: ui.View<Msg>, size: f32, color: u32, bold: bool) -> ui.StyleId {
+    let face = if bold { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }
+    v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(rgb(color)) })
+}
+
+pub fn label(mut v: ui.View<Msg>, key: str, title: str, size: f32, color: u32, bold: bool) {
+    v.text(key, title, type_style(mut v, size, color, bold))
+}
+
+pub fn mono(mut v: ui.View<Msg>, key: str, title: str, size: f32, color: u32) {
+    v.text(key, title, v.style(ui.Style { font: ui.Font.sized(size, ui.FACE_TABULAR_MONO), color: .Some(rgb(color)) }))
+}
+
+pub fn line(mut v: ui.View<Msg>, key: str) {
+    v.rect(key, ui.Box { h: .Fixed(1.0), style: fill(mut v, DIVIDER) })
+}
+
+pub fn field_spec(mut v: ui.View<Msg>, width: ui.Sizing, invalid: bool = false) -> ui.FieldSpec {
+    ui.FieldSpec {
+        w: width, h: .Fixed(H_CONTROL),
+        style: v.style(ui.Style {
+            font: ui.Font.sized(TYPE_BODY, ui.FACE_REGULAR), caret_ink: .Some(rgb(FOCUS)),
+            color: .Some(rgb(INK)), bg: .Some(rgb(FIELD_BG)), radius: R_CONTROL, border_w: 1.0,
+            border: .Some(rgb(if invalid { DANGER } else { EDGE })),
+            hover_border: .Some(rgb(if invalid { DANGER } else { DIM })), pressed_border: .Some(rgb(FOCUS)),
+            pad: ui.Insets.xy(GAP_S, GAP_XS),
+        }),
+    }
+}
+
+@derive(Copy)
+priv enum Intent { Default, Primary, Replace }
+
+priv fn action_style(intent: Intent) -> ui.Style {
+    let (base, hover, down, text) = match intent {
+        .Default => (SURFACE, HOVER, PRESSED, INK)
+        .Primary => (PRIMARY, PRIMARY_HOVER, PRIMARY_PRESSED, ON_PRIMARY)
+        .Replace => (DESTRUCTIVE, DESTRUCTIVE_HOVER, DESTRUCTIVE_PRESSED, ON_PRIMARY)
+    }
+    ui.Style {
+        font: ui.Font.sized(TYPE_BODY, ui.FACE_SEMIBOLD), radius: R_CONTROL + 1.0,
+        pad: ui.Insets.xy(GAP_L, GAP_XS), text_align: .Some(.Center),
+        bg: .Some(rgb(base)), hover_bg: .Some(rgb(hover)), pressed_bg: .Some(rgb(down)),
+        color: .Some(rgb(text)), border_w: 1.0,
+        border: .Some(if intent is .Default { rgb(OUTLINE) } else { rgba(INK, 0.12) }),
+        hover_border: .Some(if intent is .Default { rgb(EDGE) } else { rgba(INK, 0.20) }),
+    }
+}
+
+// Focused controls take precedence over window playback and dialog shortcuts.
+pub fn button(mut v: ui.View<Msg>, key: str, title: str, w: ui.Sizing, h: ui.Sizing, style: ui.StyleId, move msg: Msg) {
+    // A pressed border also paints on pointer down. Let Blood draw its
+    // keyboard-only ring around the whole target, including icon overlays.
+    let target = v.scope_id().child(key)
+    let focused = v.style(v.lookup_style(style).with_focus_for(target))
+    v.button_box(key, title, w, h, focused, msg.clone())
+    v.on_key(.Space, ui.Mods {}, msg.clone())
+    v.on_key(.Enter, ui.Mods {}, move msg)
+}
+
+pub fn action(mut v: ui.View<Msg>, key: str, title: str, move msg: Msg, primary: bool) {
+    let style = v.style(action_style(if primary { .Primary } else { .Default }))
+    button(mut v, key, title, .Hug, .Fixed(H_ACTION), style, move msg)
+}
+
+pub fn destructive_action(mut v: ui.View<Msg>, key: str, title: str, move msg: Msg) {
+    button(mut v, key, title, .Hug, .Fixed(H_ACTION), v.style(action_style(.Replace)), move msg)
+}
+
+pub fn inactive_action(mut v: ui.View<Msg>, key: str, title: str) {
+    let style = v.style(ui.Style {
+        bg: .Some(rgb(WELL_BG)), border: .Some(rgb(DIVIDER)), border_w: 1.0, radius: R_CONTROL + 1.0,
+    })
+    v.row(key, ui.Box {
+        w: .Hug, h: .Fixed(H_ACTION), align: .Center, pad: ui.Insets.xy(GAP_L, 0.0), style,
+    }) { mut v =>
+        label(mut v, "caption", title, TYPE_BODY, DIM, true)
+        v.describe(ui.DISABLED, title)
+    }
+}
+
+pub fn segments(mut v: ui.View<Msg>) -> ui.Box {
+    ui.Box {
+        w: .Hug, align: .Center, pad: ui.Insets.all(3.0), gap: 1.0,
+        style: v.style(ui.Style { bg: .Some(rgb(FIELD_BG)), radius: R_CONTROL + 2.0, border: .Some(rgb(DIVIDER)), border_w: 1.0 }),
+    }
+}
+
+priv fn segment_style(mut v: ui.View<Msg>, selected: bool, enabled: bool) -> ui.StyleId {
+    v.style(ui.Style {
+        font: ui.Font.sized(TYPE_BODY, ui.FACE_MEDIUM), radius: R_CONTROL - 1.0,
+        pad: ui.Insets.xy(10.0, 2.0), text_align: .Some(.Center),
+        bg: .Some(if selected { rgb(SELECTED) } else { ui.Color.clear() }),
+        hover_bg: if enabled { .Some(rgb(if selected { SELECTED_HOVER } else { SURFACE })) } else { .None },
+        pressed_bg: .Some(rgb(PRESSED)), border_w: 1.0,
+        border: .Some(if selected { rgb(EDGE) } else { ui.Color.clear() }),
+        color: .Some(rgb(if selected { INK } else if !enabled { DIM } else { MUTED })),
+        hover_color: if enabled { .Some(rgb(INK)) } else { .None },
+    })
+}
+
+pub fn choice(mut v: ui.View<Msg>, key: str, title: str, move msg: Msg, selected: bool) {
+    button(mut v, key, title, .Hug, .Fixed(H_SEGMENT), segment_style(mut v, selected, true), move msg)
+    v.describe(if selected { ui.SELECTED } else { ui.SELECTABLE }, title)
+}
+
+pub fn locked_choice(mut v: ui.View<Msg>, key: str, title: str) {
+    let style = segment_style(mut v, true, false)
+    v.row(key, ui.Box {
+        w: .Hug, h: .Fixed(H_SEGMENT), align: .Center, pad: ui.Insets.xy(10.0, 0.0), style,
+    }) { mut v =>
+        v.text("caption", title, v.style(ui.Style { font: ui.Font.sized(TYPE_BODY, ui.FACE_MEDIUM), color: .Some(rgb(INK)) }))
+        v.describe(ui.SELECTED | ui.READ_ONLY, title)
+    }
+}
+
+pub fn inactive_choice(mut v: ui.View<Msg>, key: str, title: str) {
+    v.text_box(key, title, .Hug, .Fixed(H_SEGMENT), segment_style(mut v, false, false))
+    v.describe(ui.DISABLED, title)
+}
+
+pub fn symbol(mut v: ui.View<Msg>, key: str, name: str, fallback: str, size: f32, color: u32) {
+    if std.os.target_os() == 1 {
+        v.system_symbol(key, name, size + 2.0, size, 1, .Color { color: rgb(color) })
+    } else {
+        label(mut v, key, fallback, size, color, true)
+    }
+}
+
+pub fn hit_control(selected: bool) -> ui.Style {
+    ui.Style {
+        bg: .Some(if selected { rgb(SELECTED) } else { ui.Color.clear() }),
+        hover_bg: .Some(rgb(if selected { SELECTED_HOVER } else { HOVER })), pressed_bg: .Some(rgb(PRESSED)), radius: R_CONTROL,
+        border_w: 1.0, border: .Some(if selected { rgb(EDGE) } else { ui.Color.clear() }),
+    }
+}
+
+pub fn hit_style(mut v: ui.View<Msg>, selected: bool = false) -> ui.StyleId {
+    v.style(hit_control(selected))
+}
+
+pub struct ActionIcon {
+    pub name: str
+    pub fallback: str
+    pub title: str = ""
+}
+
+priv fn icon_title(key: str, icon: ActionIcon) -> str {
+    if !icon.title.is_empty() { return icon.title.clone() }
+    match key {
+        "minus" => "Zoom out"
+        "plus" => "Zoom in"
+        "inspector" => "Toggle inspector"
+        "prev" => "Previous coordinate"
+        "next" => "Next coordinate"
+        "play" => if icon.name == "pause.fill" { "Pause" } else { "Play" }
+        "less" => "Decrease step"
+        "more" => "Increase step"
+        "show" => if icon.name == "eye" { "Hide channel" } else { "Show channel" }
+        "tune" => "Adjust channel"
+        _ => icon.name.clone()
+    }
+}
+
+priv struct IconStyle {
+    surface: ui.Style
+    ink: u32
+    flags: u8 = 0
+    height: f32
+    size: f32
+    pad: f32 = GAP_S
+}
+
+// Only a native button exposes its title to VoiceOver. Follow Blood's icon
+// button pattern with a zero-size label for actions showing only a symbol.
+priv fn icon_button(mut v: ui.View<Msg>, key: str, icon: ActionIcon, move msg: Msg, spec: IconStyle) {
+    let bare = icon.title.is_empty()
+    let title = icon_title(key, icon)
+    let pad = if bare { ui.Insets.zero() } else {
+        ui.Insets { left: spec.pad + spec.size + 2.0 + 6.0, right: spec.pad, top: GAP_XS, bottom: GAP_XS }
+    }
+    let style = v.style(ui.Style {
+        pad, text_align: .Some(.Left), color: .Some(rgb(spec.ink)),
+        font: ui.Font.sized(if bare { 0.0 } else { TYPE_BODY }, ui.FACE_SEMIBOLD), ..spec.surface
+    })
+    v.stack(key, ui.Box { w: if bare { .Fixed(spec.height) } else { .Hug }, h: .Fixed(spec.height) }) { mut v =>
+        let w: ui.Sizing = if bare { .Fill } else { .Hug }
+        if spec.flags == ui.DISABLED {
+            v.text_box("action", title, w, .Fill, style)
+        } else {
+            button(mut v, "action", title, w, .Fill, style, move msg)
+        }
+        if spec.flags != 0 { v.describe(spec.flags, title) }
+        v.row("overlay", ui.Box {
+            h: .Fill, align: .Center, justify: if bare { .Center } else { .Start },
+            pad: ui.Insets.xy(if bare { 0.0 } else { spec.pad }, 0.0),
+        }) { mut v =>
+            v.decorative()
+            symbol(mut v, "icon", icon.name, icon.fallback, spec.size, spec.ink)
+        }
+    }
+}
+
+pub fn primary_icon(mut v: ui.View<Msg>, key: str, icon: ActionIcon, move msg: Msg) {
+    icon_button(mut v, key, icon, move msg, IconStyle {
+        surface: action_style(.Primary), ink: ON_PRIMARY, height: H_ACTION, size: 15.0, pad: GAP_M,
+    })
+}
+
+priv fn icon_action(mut v: ui.View<Msg>, key: str, icon: ActionIcon, move msg: Msg, color: u32,
+                    enabled: bool = true, selected: bool = false, compact: bool = false) {
+    icon_button(mut v, key, icon, move msg, IconStyle {
+        surface: if enabled { hit_control(selected) } else { ui.Style {} },
+        ink: if enabled { color } else { DIM },
+        flags: if !enabled { ui.DISABLED } else if selected { ui.SELECTED } else { 0u8 },
+        height: if compact { H_SEGMENT } else { H_CONTROL }, size: if compact { 14.0 } else { 16.0 },
+    })
+}
+
+// A momentary action should never look latched. Live auto uses a switch.
+pub fn small_action(mut v: ui.View<Msg>, key: str, title: str, move msg: Msg) {
+    let style = v.style(ui.Style {
+        bg: .Some(rgb(SURFACE)), hover_bg: .Some(rgb(HOVER)), pressed_bg: .Some(rgb(PRESSED)),
+        border: .Some(rgb(OUTLINE)), hover_border: .Some(rgb(EDGE)), border_w: 1.0,
+        color: .Some(rgb(INK)), font: ui.Font.sized(TYPE_NOTE, ui.FACE_MEDIUM),
+        radius: R_CONTROL, pad: ui.Insets.xy(GAP_S, 2.0),
+    })
+    button(mut v, key, title, .Hug, .Fixed(H_SEGMENT), style, move msg)
+}
+
+// One native switch target owns both the indicator and its caption. Give
+// the indicator room in the label padding so text and focus stay aligned.
+priv fn live_action(mut v: ui.View<Msg>, title: str, move msg: Msg, on: bool, mixed: bool, left: f32, right: f32) {
+    let style = v.style(ui.Style {
+        font: ui.Font.sized(TYPE_NOTE, ui.FACE_REGULAR), color: .Some(rgb(if on || mixed { INK } else { MUTED })),
+        pad: ui.Insets { left, top: GAP_XS, right, bottom: GAP_XS }, ..hit_control(false)
+    })
+    button(mut v, "action", title, .Hug, .Fill, style, move msg)
+    v.describe_switch(on && !mixed)
+    if mixed { v.describe(0, "mixed") }
+}
+
+priv fn live_toggle(mut v: ui.View<Msg>, key: str, title: str, move msg: Msg, on: bool, mixed: bool = false) {
+    v.stack(key, ui.Box { w: .Hug, h: .Fixed(H_CONTROL) }) { mut v =>
+        live_action(mut v, title, move msg, on, mixed, GAP_XS, 28.0 + 6.0 + GAP_XS)
+        v.row("overlay", ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets.xy(GAP_XS, 0.0) }) { mut v =>
+            v.decorative()
+            v.col("switch", ui.Box.fixed(28.0, 16.0)) { mut v =>
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect.new(0.0, 0.0, 28.0, 16.0), radius: 8.0,
+                    fill: rgb(if on && !mixed { SWITCH_ON } else { SWITCH_OFF }),
+                })
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: if mixed { ui.Rect.new(8.0, 6.5, 12.0, 3.0) } else { ui.Rect.new(if on { 14.0 } else { 2.0 }, 2.0, 12.0, 12.0) },
+                    radius: if mixed { 1.5 } else { 6.0 }, fill: rgb(THUMB_INK),
+                })
+            }
+        }
+    }
+}
+
+pub fn live_check(mut v: ui.View<Msg>, key: str, title: str, move msg: Msg, on: bool) {
+    v.stack(key, ui.Box { w: .Hug, h: .Fixed(H_SEGMENT) }) { mut v =>
+        live_action(mut v, title, move msg, on, false, GAP_XS + 15.0 + 5.0, GAP_XS)
+        v.row("overlay", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(GAP_XS, 0.0) }) { mut v =>
+            v.decorative()
+            let check = v.style(ui.Style {
+                bg: .Some(rgb(if on { SELECTED } else { FIELD_BG })), border: .Some(rgb(EDGE)),
+                border_w: 1.0, radius: 4.0,
+            })
+            v.row("check", ui.Box {
+                w: .Fixed(15.0), h: .Fixed(15.0), align: .Center, justify: .Center, style: check,
+            }) { mut v =>
+                if on { symbol(mut v, "mark", "checkmark", "✓", TYPE_NOTE, INK) }
+            }
+        }
+    }
+}
+
+// A byte count alone cannot constrain long names, wide glyphs or Unicode.
+pub fn fit_title(mut v: ui.View<Msg>, text: str, width: f32, size: f32, bold: bool) -> str {
+    let font = ui.Font.sized(size, if bold { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+    let shown = shorten(text, 256)
+    let advance = v.measure_text(shown, font)
+    if advance <= width { return move shown }
+    let end = std.num.min(text.len(), (shown.len().to_f32() * width / advance).to_u64())
+    loop {
+        end = text.floor_char_boundary(end)
+        if end == 0 { return "…" }
+        let clipped = shorten(text, end)
+        if v.measure_text(clipped, font) <= width { return move clipped }
+        end -= 1
+    }
+}

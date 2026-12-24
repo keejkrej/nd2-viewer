@@ -1,0 +1,227 @@
+namespace viewer
+
+pub fn request_open(mut s: State, path: str) {
+    if s.busy || path.is_empty() { return }
+    cancel_gesture(mut s)
+    let request = initial_request(Launch { path: path.clone() }, s.canvas_w, s.canvas_h + transport_height(s))
+    s.request = .Some(move request)
+    s.playing = false
+    s.busy = true
+    s.dialog = .Closed
+    s.notice = ""
+}
+
+pub fn request_selection(mut s: State, move coords: Vec<u64>, volume: bool) {
+    if s.busy {
+        if !s.requested_coords.is_empty() { s.deferred_coords = move coords }
+        return
+    }
+    if coords == s.coords && volume == s.is_3d { return }
+    start_navigation(mut s, move coords, volume)
+}
+
+priv fn start_navigation(mut s: State, move coords: Vec<u64>, volume: bool) {
+    cancel_gesture(mut s)
+    s.requested_coords = coords.clone()
+    let job = navigation_request(s, move coords, volume)
+    s.request = .Some(move job)
+    s.busy = true
+}
+
+priv fn reload_frame(mut s: State) {
+    if s.busy || s.doc.handle == 0 { return }
+    clear_info(mut s)
+    s.dialog = .Closed
+    s.pending_axis = std.u64.MAX
+    s.edit_axis = std.u64.MAX
+    let coords = s.coords.clone()
+    let volume = s.is_3d
+    start_navigation(mut s, move coords, volume)
+}
+
+pub fn resume_selection(mut s: State) {
+    if !s.busy && !s.deferred_coords.is_empty() {
+        let coords = move s.deferred_coords
+        s.deferred_coords = []
+        let volume = s.is_3d
+        request_selection(mut s, move coords, volume)
+    }
+}
+
+priv fn change_coord(mut s: State, axis: u64, value: u64) {
+    if axis >= s.coords.len() || s.is_3d && axis == s.z_axis || value >= s.doc.info.axes[axis].size { return }
+    let coords = if !s.deferred_coords.is_empty() { s.deferred_coords.clone() }
+        else if !s.requested_coords.is_empty() { s.requested_coords.clone() } else { s.coords.clone() }
+    coords[axis] = value
+    let volume = s.is_3d
+    request_selection(mut s, move coords, volume)
+}
+
+pub fn advance_time(mut s: State, now: u64) {
+    if s.time_axis >= s.coords.len() || s.busy || !s.playing { return }
+    let t = s.time_axis
+    let count = s.doc.info.axes[t].size
+    let index = s.coords[t]
+    let next = if s.step >= count - index { 0u64 } else { index + s.step }
+    s.next_frame = now.saturating_add(1000000000 / s.fps)
+    s.edit_axis = std.u64.MAX
+    change_coord(mut s, t, next)
+}
+
+priv fn view_mode(mut s: State, volume: bool) {
+    if s.is_3d == volume || s.z_axis >= s.coords.len() || s.busy { return }
+    s.playing = false
+    s.viewport.probe = ""
+    s.viewport.drag = .None
+    s.viewport.drawing = false
+    s.edit_axis = std.u64.MAX
+    s.pending_axis = std.u64.MAX
+    if !volume || !s.volume.planes.is_empty() {
+        s.is_3d = volume
+        redraw_image(mut s)
+    } else {
+        let coords = s.coords.clone()
+        request_selection(mut s, move coords, true)
+    }
+}
+
+priv fn slide_axis(mut s: State, axis: u64, event: ui.DragEvent) {
+    if axis >= s.coords.len() || s.is_3d && axis == s.z_axis { return }
+    // Blood keeps the rectangle from pointer-down. A resize, modal or
+    // inspector toggle can invalidate it before the captured release.
+    if event.kind != .Start && s.pending_axis != axis { return }
+    s.playing = false
+    s.edit_axis = std.u64.MAX
+    if event.kind == .Cancel { s.pending_axis = std.u64.MAX; return }
+    let last = s.doc.info.axes[axis].size - 1
+    let ratio = ((event.x - event.rect.x - THUMB / 2.0) / (event.rect.w - THUMB).max(1.0)).clamp(0.0, 1.0)
+    let value = (ratio.to_f64() * last.to_f64()).round().to_u64()
+    if event.kind == .End {
+        s.pending_axis = std.u64.MAX
+        change_coord(mut s, axis, value)
+    } else {
+        s.pending_axis = axis
+        s.pending_coord = value
+    }
+}
+
+priv fn change_axis(mut s: State, axis: u64, up: bool) {
+    if axis >= s.coords.len() || s.is_3d && axis == s.z_axis { return }
+    let value = shown_coordinate(s, axis)
+    s.playing = false
+    s.edit_axis = std.u64.MAX
+    let next = if up { value.saturating_add(1) } else { value.saturating_sub(1) }
+    change_coord(mut s, axis, next)
+}
+
+priv fn edit_coord(mut s: State, axis: u64, text: str) {
+    if axis >= s.coords.len() || s.is_3d && axis == s.z_axis { return }
+    s.playing = false
+    if text.is_empty() {
+        s.edit_axis = axis
+        s.edit_value = ""
+        return
+    }
+    let value = std.num.parse_u64(text) catch { std.Malformed { .. } | std.Overflow { .. } => return }
+    if value >= s.doc.info.axes[axis].size { return }
+    s.edit_axis = axis
+    s.edit_value = text.clone()
+    change_coord(mut s, axis, value)
+}
+
+priv fn close_dialog(mut s: State) {
+    cancel_gesture(mut s)
+    s.pending_axis = std.u64.MAX
+    if !s.error.is_empty() { s.error = ""; return }
+    if s.tools.active { tool_message(mut s, .Cancel); return }
+    if s.dialog == .Tune { cancel_tune(mut s) }
+    else if s.dialog != .Closed { clear_info(mut s); s.dialog = .Closed }
+    else if s.playing { s.playing = false }
+    else {
+        s.viewport.drawing = false
+        s.roi = Roi {}
+        s.edit_axis = std.u64.MAX
+    }
+}
+
+pub fn update_viewer(mut s: State, msg: Msg) {
+    if msg is .Escape | .Dismiss { close_dialog(mut s); return }
+    if !s.error.is_empty() { return }
+    if s.tools.active {
+        if msg is .Tool(m) { tool_message(mut s, m.clone()) }
+        return
+    }
+    if s.dialog == .Tune { tune_message(mut s, msg); return }
+    if s.dialog != .Closed {
+        match msg {
+            .Path(path) => s.pick_path = path.clone()
+            .ConfirmPath => {
+                let path = s.pick_path.trim()
+                request_open(mut s, path)
+            }
+            .InfoTab(frame) => show_info(mut s, frame)
+            .InfoSearch(text) => filter_info(mut s, text)
+            .InfoPage(next) => turn_info_page(mut s, next)
+            .Reload => reload_frame(mut s)
+            _ => {}
+        }
+        return
+    }
+    if msg is .Open {
+        if !s.busy { cancel_gesture(mut s); s.open_picker = true; s.playing = false }
+        return
+    }
+    if s.doc.handle == 0 { return }
+    if msg is .Inspector {
+        cancel_gesture(mut s)
+        s.inspector_visible = !s.inspector_visible
+        if s.edit_axis != s.time_axis { s.edit_axis = std.u64.MAX }
+        let size = ui.Size { w: s.window_w, h: s.window_h }
+        resize_viewer(mut s, size)
+        return
+    }
+    if s.busy && (s.requested_coords.is_empty() || s.requested_coords == s.coords) { return }
+    if msg is .Tool(_) | .FileInfo | .Tune(_) | .Tint(_) { cancel_gesture(mut s) }
+    match msg {
+        .Navigate(i, up) => change_axis(mut s, i, up)
+        .Coordinate(i, value) => edit_coord(mut s, i, value)
+        .Slide(i, event) => slide_axis(mut s, i, event)
+        .Play => {
+            if s.time_axis < s.coords.len() {
+                s.playing = !s.playing
+                s.next_frame = 0
+            }
+        }
+        .Speed => s.fps = match s.fps { 10 => 15, 15 => 24, 24 => 1, 1 => 5, _ => 10 }
+        .Step(up) => {
+            if s.time_axis < s.coords.len() {
+                let last = s.doc.info.axes[s.time_axis].size - 1
+                if up && s.step < last { s.step += 1 }
+                if !up && s.step > 1 { s.step -= 1 }
+            }
+        }
+        _ if s.busy => {}
+        .Tool(m) => tool_message(mut s, m.clone())
+        .FileInfo => show_info(mut s, false)
+        .Reload => reload_frame(mut s)
+        .Fit => fit_view(mut s)
+        .Actual => actual_size(mut s)
+        .Zoom(factor) => {
+            let x = s.canvas_w / 2.0
+            let y = s.canvas_h / 2.0
+            zoom_at(mut s, factor, x, y)
+        }
+        .ToggleRoi => {
+            if !s.is_3d { s.viewport.drawing = !s.viewport.drawing }
+        }
+        .ClearRoi => { s.roi = Roi {}; s.viewport.drawing = false }
+        .View3D(volume) => view_mode(mut s, volume)
+        .Projection(mode) => {
+            if s.is_3d { s.camera.mode = mode; redraw_image(mut s) }
+        }
+        .Pointer(e) => pointer(mut s, e)
+        .Tune(i) | .Tint(i) => open_tune(mut s, i)
+        .ShowChannel(_) | .LiveChannel(_) | .AutoChannel(_) | .AutoAll | .LiveAll => channel_message(mut s, msg)
+        _ => {}
+    }
+}

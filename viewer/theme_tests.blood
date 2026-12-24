@@ -1,0 +1,297 @@
+namespace viewer
+
+test "inspector rounds broad windows but preserves adjacent floating levels" {
+    let (a, b) = intensity_bounds(22.0, 1472.857142857143)
+    assert a == "22" && b == "1473"
+    let (x, y) = intensity_bounds(1.0000001192092896, 1.000000238418579)
+    assert x != y && std.num.parse_f64(x)? < std.num.parse_f64(y)?
+}
+
+priv fn inspector_fixture() -> State {
+    let info = Info {
+        width: 2, height: 1, bits: 16, storage_bits: 16,
+        axes: [Axis { name: "Time", kind: "time", size: 500 }, Axis { name: "Z", kind: "z", size: 500 }],
+        channels: [ChannelInfo { name: "GFP", color: 0x00ff00 }],
+    }
+    let s = State {
+        doc: Document { info, handle: 1 }, path: "test.nd2", coords: [27, 27], time_axis: 0, z_axis: 1,
+        frame: Frame { width: 2, height: 1, channels: 1, pixels: [1, 2] },
+        channels: [Channel { color: 0x00ff00 }], charts: [Histogram { bins: [1, 1], min: 1.0, max: 2.0 }],
+    }
+    resize_viewer(mut s, ui.Size { w: 920.0, h: 620.0 })
+    move s
+}
+
+priv fn inspector_field() -> ui.Id {
+    ui.key("root").child("window").child("workspace").child("sidebar").child("position").child("axis-1").child("selection").child("value")
+}
+
+test "inspector leaves arrow keys and Space to coordinate fields until blur" {
+    let s = inspector_fixture()
+    let w = ui.Scene.open<Msg>(512, s.window_w, s.window_h)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    w.prefer(.Instant)
+    let _ = w.step(s, mut shell, text)
+    let field = inspector_field()
+    w.input(mut s, .Focus { id: field })
+    assert w.focused() == field && s.coordinate_focused
+    let _ = w.step(s, mut shell, text)
+    w.input(mut s, .Key { key: .Left })
+    w.input(mut s, .Key { key: .Right })
+    w.input(mut s, .Key { key: .Up })
+    w.input(mut s, .Key { key: .Down })
+    w.input(mut s, .Key { key: .Space })
+    assert !s.busy && !s.playing && s.request.is_none()
+    let canvas = ui.key("root").child("window").child("workspace").child("viewer").child("canvas")
+    w.input(mut s, .Focus { id: canvas })
+    assert !s.coordinate_focused
+    let _ = w.step(s, mut shell, text)
+    w.input(mut s, .Key { key: .Space })
+    assert s.playing
+    w.input(mut s, .Key { key: .Left })
+    assert s.busy && s.requested_coords == [26, 27] && !s.playing
+}
+
+test "inspector allows commands during coordinate edits and tuning fits the narrow window" {
+    let s = inspector_fixture()
+    let w = ui.Scene.open<Msg>(512, s.window_w, s.window_h)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    w.prefer(.Instant)
+    let _ = w.step(s, mut shell, text)
+    let area = ui.key("root").child("window").child("workspace")
+    let sidebar = area.child("sidebar")
+    let canvas = area.child("viewer").child("canvas")
+    w.input(mut s, .Focus { id: inspector_field() })
+    let mods = ui.Mods { cmd: true, shift: true }
+    w.input(mut s, .Key { key: .Char { ch: 'i' }, mods })
+    let _ = w.step(s, mut shell, text)
+    assert !s.coordinate_focused && !s.inspector_visible && w.rect_of(sidebar).is_none()
+    let .Some(full) = w.rect_of(canvas) else { assert false; return }
+    assert full.w == s.window_w && full.w == s.canvas_w
+    w.input(mut s, .Key { key: .Char { ch: 'i' }, mods })
+    let _ = w.step(s, mut shell, text)
+    assert s.inspector_visible && w.rect_of(sidebar).is_some()
+    let chart = sidebar.child("channels").child("channel-0").child("histogram")
+    let .Some(r) = w.rect_of(chart) else { assert false; return }
+    let x = r.x + r.w / 2.0
+    let y = r.y + r.h / 2.0
+    w.input(mut s, .Down { x, y })
+    w.input(mut s, .Up { x, y })
+    assert s.dialog == .Tune
+    let _ = w.step(s, mut shell, text)
+    let tuning = ui.key("root").child("backdrop").child("tuning")
+    let .Some(p) = w.rect_of(tuning) else { assert false; return }
+    let .Some(save) = w.rect_of(tuning.child("footer").child("save")) else { assert false; return }
+    assert p.x == s.canvas_w && p.w == SIDEBAR_WIDTH
+    assert save.y + save.h <= s.window_h - STATUS_HEIGHT && save.x + save.w <= s.window_w
+}
+
+test "inspector pointer focus and Left insert a digit at the visible caret" {
+    let s = inspector_fixture()
+    let w = ui.Scene.open<Msg>(512, s.window_w, s.window_h)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    w.prefer(.Instant)
+    let _ = w.step(s, mut shell, text)
+    let .Some(r) = w.rect_of(inspector_field()) else { assert false; return }
+    let x = r.x + r.w - 4.0
+    let y = r.y + r.h / 2.0
+    w.input(mut s, .Down { x, y })
+    w.input(mut s, .Up { x, y })
+    let _ = w.step(s, mut shell, text)
+    assert s.coordinate_focused
+    w.input(mut s, .Key { key: .Left })
+    w.input(mut s, .Commit { text: "1", composed: false })
+    assert s.requested_coords == [27, 217]
+}
+
+test "welcome opens a file from the single main action and recovers from errors" {
+    let s = State {}
+    let w = ui.Scene.open<Msg>(512, 920.0, 620.0)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    w.prefer(.Instant)
+    let _ = w.step(s, mut shell, text)
+    let root = ui.key("root")
+    let area = root.child("window")
+    let open = area.child("welcome").child("open")
+    assert w.rect_of(area.child("header")).is_none()
+    let .Some(r) = w.rect_of(open) else { assert false; return }
+    let x = r.x + r.w / 2.0
+    let y = r.y + r.h / 2.0
+    w.input(mut s, .Down { x, y })
+    w.input(mut s, .Up { x, y })
+    assert s.open_picker
+    s.open_picker = false
+    s.error = "Unsupported file"
+    w.invalidate()
+    let _ = w.step(s, mut shell, text)
+    assert w.rect_of(root.child("backdrop").child("error")).is_some()
+    w.input(mut s, .Key { key: .Escape })
+    let _ = w.step(s, mut shell, text)
+    assert s.error.is_empty() && w.rect_of(root.child("backdrop")).is_none()
+    w.input(mut s, .Key { key: .Char { ch: 'o' }, mods: ui.Mods { cmd: true } })
+    assert s.open_picker
+}
+
+test "file header keeps the native window controls clear and Open clickable" {
+    for width in [920.0f32, INITIAL_WIDTH] {
+        let s = inspector_fixture()
+        resize_viewer(mut s, ui.Size { w: width, h: s.window_h })
+        let w = ui.Scene.open<Msg>(512, s.window_w, s.window_h)
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        w.prefer(.Instant)
+        let _ = w.step(s, mut shell, text)
+        let header = ui.key("root").child("window").child("header")
+        let .Some(mark) = w.rect_of(header.child("stack")) else { assert false; return }
+        let .Some(open) = w.rect_of(header.child("open").child("action")) else { assert false; return }
+        // AppKit draws the unified toolbar's traffic lights outside the Blood scene.
+        if std.os.target_os() == 1 { assert mark.x >= 80.0 + GAP_L }
+        else { assert mark.x == GAP_L }
+        assert mark.x + mark.w < open.x
+        assert mark.y + mark.h * 0.5 == HEADER_HEIGHT * 0.5
+        let x = open.x + open.w * 0.5
+        let y = open.y + open.h * 0.5
+        w.input(mut s, .Down { x, y })
+        w.input(mut s, .Up { x, y })
+        assert s.open_picker
+    }
+}
+
+test "a long acquisition name and volume controls fit the minimum viewer width" {
+    let s = inspector_fixture()
+    s.path = "/samples/Long acquisition with wide characters 細胞核研究第十六回_β_十二月_細胞_測定_60×_000123456789.nd2"
+    s.is_3d = true
+    s.volume_channels = s.channels.clone()
+    s.volume_charts = s.charts.clone()
+    let w = ui.Scene.open<Msg>(512, s.window_w, s.window_h)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    w.prefer(.Instant)
+    let _ = w.step(s, mut shell, text)
+    let root = ui.key("root").child("window")
+    let header = root.child("header")
+    let .Some(file) = w.rect_of(header.child("file")) else { assert false; return }
+    let .Some(info) = w.rect_of(header.child("details")) else { assert false; return }
+    let .Some(export) = w.rect_of(header.child("export")) else { assert false; return }
+    assert file.w > 0.0 && file.x + file.w < info.x && export.x + export.w <= s.window_w
+    let bar = root.child("workspace").child("viewer").child("toolbar")
+    let .Some(mode) = w.rect_of(bar.child("projection")) else { assert false; return }
+    let .Some(zoom) = w.rect_of(bar.child("zoom")) else { assert false; return }
+    let .Some(fit) = w.rect_of(bar.child("fit")) else { assert false; return }
+    assert mode.x + mode.w < zoom.x && zoom.x + zoom.w < fit.x && fit.x + fit.w <= s.canvas_w
+    let .Some(plus) = w.rect_of(bar.child("zoom").child("plus")) else { assert false; return }
+    let x = plus.x + plus.w / 2.0
+    let y = plus.y + plus.h / 2.0
+    w.input(mut s, .Down { x, y })
+    w.input(mut s, .Up { x, y })
+    assert s.camera.zoom > 1.0
+}
+
+test "Space activates focused viewer controls and plays from the image" {
+    let s = inspector_fixture()
+    s.pixels = render_frame(s.frame, s.channels)
+    let w = ui.Scene.open<Msg>(512, s.window_w, s.window_h)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    w.prefer(.Instant)
+    let _ = w.step(s, mut shell, text)
+    let root = ui.key("root").child("window")
+    let area = root.child("workspace")
+    let viewer = area.child("viewer")
+    let live = area.child("sidebar").child("channels").child("channel-0").child("contrast").child("live").child("action")
+    w.input(mut s, .Focus { id: live })
+    assert w.focused() == live
+    w.input(mut s, .Key { key: .Space })
+    assert !s.channels[0].live && !s.playing
+    let _ = w.step(s, mut shell, text)
+    let roi = viewer.child("toolbar").child("roi").child("action")
+    w.input(mut s, .Focus { id: roi })
+    assert w.focused() == roi
+    w.input(mut s, .Key { key: .Space })
+    assert s.viewport.drawing && !s.playing
+    let _ = w.step(s, mut shell, text)
+    w.input(mut s, .Key { key: .Escape })
+    let _ = w.step(s, mut shell, text)
+    let export = root.child("header").child("export").child("action")
+    w.input(mut s, .Focus { id: export })
+    assert w.focused() == export
+    w.input(mut s, .Key { key: .Space })
+    assert s.tools.active && !s.playing
+    let _ = w.step(s, mut shell, text)
+    w.input(mut s, .Key { key: .Escape })
+    let _ = w.step(s, mut shell, text)
+    let .Some(canvas) = w.rect_of(viewer.child("canvas")) else { assert false; return }
+    let x = canvas.x + canvas.w * 0.5
+    let y = canvas.y + canvas.h * 0.5
+    w.input(mut s, .Down { x, y })
+    w.input(mut s, .Up { x, y })
+    let _ = w.step(s, mut shell, text)
+    w.input(mut s, .Key { key: .Space })
+    assert s.playing && !s.tools.active
+}
+
+test "Enter on Cancel never submits the typed file path" {
+    let s = State { dialog: .Path, pick_path: "/samples/stack.nd2" }
+    let w = ui.Scene.open<Msg>(512, 920.0, 620.0)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    w.prefer(.Instant)
+    let _ = w.step(s, mut shell, text)
+    let panel = ui.key("root").child("backdrop").child("open")
+    let cancel = panel.child("footer").child("cancel")
+    w.input(mut s, .Focus { id: cancel })
+    assert w.focused() == cancel
+    w.input(mut s, .Key { key: .Enter })
+    assert s.dialog == .Closed && s.request.is_none() && !s.busy
+    s.dialog = .Path
+    w.invalidate()
+    let _ = w.step(s, mut shell, text)
+    let path = panel.child("path")
+    w.input(mut s, .Focus { id: path })
+    assert w.focused() == path
+    w.input(mut s, .Key { key: .Enter })
+    assert s.dialog == .Closed && s.request.is_some() && s.busy
+}
+
+test "empty Z and time edits restore the loaded coordinate on blur" {
+    for time in [false, true] {
+        for hide in [false, true] {
+            let s = inspector_fixture()
+            let w = ui.Scene.open<Msg>(512, s.window_w, s.window_h)
+            let shell = ui.FakeShell {}
+            let text = ui.OutlineText {}
+            w.prefer(.Instant)
+            let _ = w.step(s, mut shell, text)
+            let root = ui.key("root").child("window")
+            let stage = root.child("workspace").child("viewer")
+            let field = if time { stage.child("transport").child("value") } else { inspector_field() }
+            let axis = if time { s.time_axis } else { s.z_axis }
+            w.input(mut s, .Focus { id: field })
+            let _ = w.step(s, mut shell, text)
+            w.input(mut s, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } })
+            w.input(mut s, .Key { key: .Backspace })
+            let _ = w.step(s, mut shell, text)
+            assert s.edit_axis == axis && s.edit_value.is_empty() && !s.busy
+            if time && !hide {
+                // The shortcut preserves the time field, including its unfinished edit.
+                w.input(mut s, .Key { key: .Char { ch: 'i' }, mods: ui.Mods { cmd: true, shift: true } })
+                let _ = w.step(s, mut shell, text)
+                assert !s.inspector_visible && w.focused() == field && s.edit_axis == axis
+            }
+            let target = if hide { root.child("header").child("inspector") } else { stage.child("canvas") }
+            let .Some(r) = w.rect_of(target) else { assert false; return }
+            let x = r.x + r.w * 0.5
+            let y = r.y + r.h * 0.5
+            w.input(mut s, .Down { x, y })
+            w.input(mut s, .Up { x, y })
+            let _ = w.step(s, mut shell, text)
+            assert !s.time_focused && !s.coordinate_focused && s.edit_axis == std.u64.MAX
+            assert !s.busy && s.request.is_none() && shown_coordinate(s, axis) == 27
+            if hide { assert !s.inspector_visible }
+        }
+    }
+}

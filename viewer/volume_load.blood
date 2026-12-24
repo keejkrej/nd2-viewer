@@ -1,0 +1,87 @@
+namespace viewer
+
+// Account for both the source planes and the contiguous scalar texture.
+// Reject a bad dimension or a pathological stack before allocating.
+priv const STACK_BYTES: u64 = 2147483648
+
+priv fn stack_fits(info: Info, depth: u64) -> bool {
+    let c = info.channels.len()
+    if depth == 0 || info.width == 0 || info.height == 0 || c == 0 || c > STACK_BYTES / 8 {
+        return false
+    }
+    let plane_limit = STACK_BYTES / depth
+    let bytes = if info.storage_bits == 32 { 8u64 } else { 4u64 }
+    plane_limit > 128 && info.width <= (plane_limit - 128) / info.height / (c * bytes)
+}
+
+pub fn black_frame(info: Info) -> Frame fails { ReadError } {
+    if !stack_fits(info, 1) { fail ReadError { message: "Invalid or oversized frame" } }
+    let channels = info.channels.len()
+    if info.storage_bits == 32 {
+        return Frame {
+            width: info.width, height: info.height, channels, floating: info.encoding == "float",
+            original32: Vec.filled(info.width * info.height * channels, 0),
+        }
+    }
+    Frame {
+        width: info.width, height: info.height, channels,
+        pixels: Vec.filled(info.width * info.height * channels, 0),
+    }
+}
+
+priv fn spacing_or(value: f64, fallback: f64) -> f64 {
+    if value.is_finite() && value > 0.0 { value } else { fallback }
+}
+
+priv fn voxel_spacing(dx: f64, dy: f64, dz: f64) -> (f64, f64, f64) {
+    let x = spacing_or(dx, spacing_or(dy, spacing_or(dz, 1.0)))
+    let y = spacing_or(dy, x)
+    (x, y, spacing_or(dz, (x + y) * 0.5))
+}
+
+priv fn assemble_volume(doc: Document, coords: Vec<u64>, tolerant: bool, mut warnings: Vec<str>) -> Volume
+    needs { Reader } fails { ReadError } {
+    let info = doc.info
+    let .Some(z) = info.axes.find_index({ a => a.kind == "z" && a.size > 1 }) else {
+        fail ReadError { message: "3D needs at least two Z slices" }
+    }
+    let depth = info.axes[z].size
+    if !stack_fits(info, depth) {
+        fail ReadError { message: "This Z stack has invalid dimensions or exceeds the 2 GiB 3D memory budget." }
+    }
+    if coords.len() != info.axes.len() {
+        fail ReadError { message: "Wrong number of Z stack coordinates" }
+    }
+    let planes = Vec.with_capacity<Frame>(depth)
+    let missing = Vec.new<bool>()
+    let cursor = coords.clone()
+    for slice in 0..depth {
+        cursor[z] = slice
+        let frame = read_frame(doc, cursor) catch {
+            ReadError { message } => {
+                if !tolerant { fail ReadError { message } }
+                if missing.is_empty() { missing = Vec.filled(depth, false) }
+                missing[slice] = true
+                warnings.push("Substituted black Z=$slice — $message")
+                black_frame(info)?
+            }
+        }
+        if frame.width != info.width || frame.height != info.height ||
+            frame.channels != info.channels.len() || !renderable_frame(frame) {
+            fail ReadError { message: "Z=$slice does not match the stack dimensions or channels" }
+        }
+        planes.push(move frame)
+    }
+    let (dx, dy, dz) = voxel_spacing(info.dx, info.dy, info.dz)
+    Volume { planes, missing, dx, dy, dz }
+}
+
+pub fn load_volume(doc: Document, coords: Vec<u64>) -> Volume needs { Reader } fails { ReadError } {
+    let warnings = Vec.new<str>()
+    assemble_volume(doc, coords, false, mut warnings)?
+}
+
+pub fn load_volume_for_movie(doc: Document, coords: Vec<u64>, mut warnings: Vec<str>) -> Volume
+    needs { Reader } fails { ReadError } {
+    assemble_volume(doc, coords, true, mut warnings)?
+}

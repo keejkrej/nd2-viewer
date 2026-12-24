@@ -1,0 +1,28 @@
+namespace viewer
+
+test "ZIP preserves standalone ROI bytes with distinct safe Unicode member names" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("out")?
+        // Both labels sanitize to the same text. The channel numbers must
+        // keep them distinct, with no directories or traversal in the ZIP.
+        let info = Info { width: 2, height: 2, bits: 12, storage_bits: 16, channels: [
+            ChannelInfo { name: "../α/Tubulin" }, ChannelInfo { name: "..\\α\\Tubulin" },
+        ] }
+        let frame = Frame { width: 2, height: 2, channels: 2, pixels: [9, 99, 1024, 4095, 8, 88, 256, 2] }
+        let rgba = render_frame(frame, default_channels(info))
+        let roi = Roi { x: 1, width: 1, height: 2 }
+        let path = "out/Series γ.1.zip"
+        assert save_still_set(path, info, frame, rgba, 2, 2, roi, true, true)? == 1
+        let wire = std.sys.Fs.read(path)?
+        let archive = zip.Archive.from_bytes(wire.view_of())?
+        assert archive.entries().len() == 3
+        let names = ["Series γ.1.png", "Series γ.1_C1_α_Tubulin.tif", "Series γ.1_C2_α_Tubulin.tif"]
+        for name in names { assert !std.sys.Fs.exists(std.path.join("out", name))? }
+
+        assert save_still_set(names[0], info, frame, rgba, 2, 2, roi, true, false)? == 1
+        assert save_still_set("Series γ.1.tif", info, frame, [], 0, 0, roi, false, true)? == 2
+        for name in names {
+            assert archive.bytes(name, zip.Options.default())? == std.sys.Fs.read(name)?
+        }
+    }
+}

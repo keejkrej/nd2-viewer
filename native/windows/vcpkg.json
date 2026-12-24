@@ -1,0 +1,4 @@
+{
+  "builtin-baseline": "fa53f2bafd184d00a0441df3bc760e28668893c9",
+  "dependencies": ["libczi"]
+}

@@ -1,0 +1,335 @@
+namespace viewer
+
+// A scene's footprint spans Z and time. Fit to that fixed rectangle so a
+// moving tile keeps its physical position, including during movie export.
+// Always include the actual sections for sources without scene metadata.
+priv fn volume_bounds(volume: Volume) -> PlaneBounds {
+    let left = std.u64.MAX
+    let top = std.u64.MAX
+    let right = 0u64
+    let bottom = 0u64
+    for z in 0..volume.planes.len() {
+        if z < volume.missing.len() && volume.missing[z] { continue }
+        let frame = volume.planes[z]
+        for area in [acquired_area(frame), frame.scene_bounds] {
+            if area.width == 0 || area.height == 0 { continue }
+            let b = canvas_area(area, frame.width, frame.height)
+            if b.width == 0 { continue }
+            left = std.num.min(left, b.x)
+            top = std.num.min(top, b.y)
+            right = std.num.max(right, b.x + b.width)
+            bottom = std.num.max(bottom, b.y + b.height)
+        }
+    }
+    if right <= left || bottom <= top { return acquired_area(volume.planes[0]) }
+    PlaneBounds { x: left, y: top, width: right - left, height: bottom - top }
+}
+
+priv fn pack_rows<T: std.Copy>(samples: [T], mut buffer: [T], source: Frame,
+                               bounds: PlaneBounds, z: u64) {
+    let area = acquired_area(source)
+    let n = area.width * source.channels
+    for y in area.y..(area.y + area.height) {
+        let from = (y * source.width + area.x) * source.channels
+        let row = z * bounds.height + (y - bounds.y)
+        let to = (row * bounds.width + (area.x - bounds.x)) * source.channels
+        let _ = std.slice.copy_from(mut buffer[to..(to + n)], samples[from..(from + n)])
+    }
+}
+
+pub fn prepare_volume(volume: Volume, channels: Vec<Channel>) -> VolumeTexture {
+    let depth = volume.planes.len()
+    if depth == 0 { return VolumeTexture {} }
+    let width = volume.planes[0].width
+    let height = volume.planes[0].height
+    let components = volume.planes[0].channels
+    let wide = !volume.planes[0].original32.is_empty()
+    let floating = volume.planes[0].floating
+    let bytes = if wide { 4u64 } else { 2u64 }
+    if width == 0 || height == 0 || components == 0 ||
+        width > STACK_BYTES / 2 / bytes / components / height / depth {
+        return VolumeTexture {}
+    }
+    for plane in volume.planes {
+        if plane.width != width || plane.height != height || plane.channels != components ||
+            plane.original32.is_empty() == wide || plane.floating != floating || !renderable_frame(plane) {
+            return VolumeTexture {}
+        }
+    }
+    let (dx, dy, dz) = voxel_spacing(volume.dx, volume.dy, volume.dz)
+    let bounds = volume_bounds(volume)
+    let texture = VolumeTexture {
+        width: bounds.width, height: bounds.height, bounds, depth, dx, dy, dz, components, floating,
+        channels: channels.clone(), missing: volume.missing.clone(),
+    }
+    let n = bounds.width * bounds.height * depth * components
+    let packed = volume.planes.find_index({ frame =>
+        let area = acquired_area(frame)
+        area.width != width || area.height != height
+    }).is_none()
+    if packed {
+        if wide {
+            texture.original32.reserve(n)
+            for plane in volume.planes { texture.original32.append_copy(plane.original32) }
+        } else {
+            texture.pixels.reserve(n)
+            for plane in volume.planes { texture.pixels.append_copy(plane.pixels) }
+        }
+    } else {
+        if wide {
+            // Zero can be bright in a signed intensity window.
+            texture.original32 = Vec.filled(n, if floating { 0x7fc00000 } else { 0 })
+        } else {
+            texture.pixels = Vec.filled(n, 0)
+        }
+        for z in 0..depth {
+            if z < volume.missing.len() && volume.missing[z] { continue }
+            let plane = volume.planes[z]
+            if wide {
+                pack_rows(plane.original32, mut texture.original32.view_of_mut(), plane, bounds, z)
+            } else {
+                pack_rows(plane.pixels, mut texture.pixels.view_of_mut(), plane, bounds, z)
+            }
+        }
+    }
+    move texture
+}
+
+@derive(Copy)
+priv struct Point3 { x: f64, y: f64, z: f64 }
+
+priv struct Projection {
+    // Index-space pixel and ray increments. Sample centres lie at i + 0.5.
+    right: Point3
+    down: Point3
+    ray: Point3
+    bounds: Point3
+    step_length: f64
+    mode: RenderMode
+    stride: u64
+    active: Vec<Transfer>
+    interactive: bool
+}
+
+priv fn projection(t: VolumeTexture, camera: Camera, width: u64, height: u64, interactive: bool) -> Projection {
+    let radians: f64 = 0.017453292519943295
+    let (sy, cy) = (camera.yaw * radians).sin_cos()
+    let (sp, cp) = (camera.pitch * radians).sin_cos()
+    let (dx, dy, dz) = voxel_spacing(t.dx, t.dy, t.dz)
+    let w = t.width.to_f64() * dx
+    let h = t.height.to_f64() * dy
+    let d = t.depth.to_f64() * dz
+    // Orthographic fit of the eight physical corners, including voxel
+    // thickness. The same basis and sample origin serve every render mode.
+    let span_x = cy.abs() * w + sy.abs() * d
+    let span_y = (sy * sp).abs() * w + cp.abs() * h + (cy * sp).abs() * d
+    let size = (span_x / width.to_f64()).max(span_y / height.to_f64()) /
+        (0.94 * camera.zoom.clamp(0.01, 100.0))
+    let rx = -sy * cp / dx
+    let ry = sp / dy
+    let rz = cy * cp / dz
+    // A full-resolution step advances by one voxel along the dominant
+    // index axis. An oblique ray therefore stays dense even for thick Z.
+    let step = 1.0 / rx.abs().max(ry.abs()).max(rz.abs())
+    Projection {
+        right: Point3 { x: cy * size / dx, y: 0.0, z: sy * size / dz }
+        down: Point3 { x: sy * sp * size / dx, y: cp * size / dy, z: -cy * sp * size / dz }
+        ray: Point3 { x: rx * step, y: ry * step, z: rz * step }
+        bounds: Point3 { x: t.width.to_f64(), y: t.height.to_f64(), z: t.depth.to_f64() }
+        step_length: step / (dx * dy).sqrt()
+        mode: camera.mode
+        stride: t.components
+        active: transfers(t.channels, t.components)
+        interactive
+    }
+}
+
+priv fn clip_ray(origin: f64, delta: f64, size: f64, mut first: f64, mut last: f64) -> bool {
+    if delta.abs() < 1.0e-12 { return origin >= 0.0 && origin < size }
+    let a = -origin / delta
+    let b = (size - origin) / delta
+    first = first.max(a.min(b))
+    last = last.min(a.max(b))
+    last > first
+}
+
+@derive(Copy)
+priv struct Sample3 { r: f64 = 0.0, g: f64 = 0.0, b: f64 = 0.0 }
+
+@inline
+priv fn intensity(t: VolumeTexture, offset: u64) -> f64 {
+    if !t.pixels.is_empty() { return t.pixels[offset].to_f64() }
+    sample32(t.original32[offset], t.floating)
+}
+
+@derive(Copy)
+priv struct Neighbours {
+    base: u64, dx: u64, dy: u64, dz: u64
+    fx: f64, fy: f64, fz: f64, slice: u64
+}
+
+priv fn neighbours(t: VolumeTexture, p: Projection, x: f64, y: f64, z: f64) -> Neighbours {
+    let u = (x - 0.5).clamp(0.0, p.bounds.x - 1.0)
+    let v = (y - 0.5).clamp(0.0, p.bounds.y - 1.0)
+    let w = (z - 0.5).clamp(0.0, p.bounds.z - 1.0)
+    let ix = u.to_u64()
+    let iy = v.to_u64()
+    let iz = w.to_u64()
+    Neighbours {
+        base: ((iz * t.height + iy) * t.width + ix) * p.stride
+        dx: if ix + 1 < t.width { p.stride } else { 0 }
+        dy: if iy + 1 < t.height { t.width * p.stride } else { 0 }
+        dz: if iz + 1 < t.depth { t.width * t.height * p.stride } else { 0 }
+        fx: u - ix.to_f64(), fy: v - iy.to_f64(), fz: w - iz.to_f64(), slice: iz
+    }
+}
+
+// Interpolate source intensities before applying any display window. A
+// missing neighbour must not discard a finite sample at a voxel centre.
+@inline
+priv fn interpolate(a: f64, b: f64, fraction: f64) -> f64 {
+    if fraction == 0.0 || !b.is_finite() { return a }
+    if !a.is_finite() { return b }
+    a + (b - a) * fraction
+}
+
+priv fn bilinear(t: VolumeTexture, n: Neighbours, offset: u64, slice: u64) -> f64 {
+    if slice < t.missing.len() && t.missing[slice] { return std.f64.NAN }
+    let top = interpolate(intensity(t, offset), intensity(t, offset + n.dx), n.fx)
+    let bottom = interpolate(intensity(t, offset + n.dy), intensity(t, offset + n.dy + n.dx), n.fx)
+    interpolate(top, bottom, n.fy)
+}
+
+priv fn add_signal(mut result: Sample3, channel: Transfer, value: f64) {
+    if !value.is_finite() { return }
+    let level = ((value - channel.low) * channel.scale).clamp(0.0, 1.0)
+    result.r += level * channel.red
+    result.g += level * channel.green
+    result.b += level * channel.blue
+}
+
+priv fn saturated(s: Sample3) -> Sample3 {
+    Sample3 { r: s.r.min(255.0), g: s.g.min(255.0), b: s.b.min(255.0) }
+}
+
+priv fn trace(t: VolumeTexture, p: Projection, x: f64, y: f64, mut maxima: [f64]) -> Sample3 {
+    let ox = p.bounds.x * 0.5 + x * p.right.x + y * p.down.x
+    let oy = p.bounds.y * 0.5 + y * p.down.y
+    let oz = p.bounds.z * 0.5 + x * p.right.z + y * p.down.z
+    let first: f64 = -1.0e30
+    let last: f64 = 1.0e30
+    if !clip_ray(ox, p.ray.x, p.bounds.x, mut first, mut last) ||
+        !clip_ray(oy, p.ray.y, p.bounds.y, mut first, mut last) ||
+        !clip_ray(oz, p.ray.z, p.bounds.z, mut first, mut last) {
+        return Sample3 {}
+    }
+    let full_steps = (last - first).ceil().max(1.0)
+    let count = if p.interactive { full_steps.min(48.0) } else { full_steps }
+    let dt = (last - first) / count
+    let time = first + 0.5 * dt
+    let sx = ox + time * p.ray.x
+    let sy = oy + time * p.ray.y
+    let sz = oz + time * p.ray.z
+    let dx = dt * p.ray.x
+    let dy = dt * p.ray.y
+    let dz = dt * p.ray.z
+    let result = Sample3 {}
+    let remaining: f64 = 1.0
+    let density = dt * p.step_length * (0.32 / (255.0 * 255.0))
+    for c in 0..p.active.len() { maxima[c] = p.active[c].low }
+    for _ in 0..count.to_u64() {
+        if p.mode == .Detail && !p.interactive {
+            let n = neighbours(t, p, sx, sy, sz)
+            for c in 0..p.active.len() {
+                let address = n.base + p.active[c].index
+                let a = bilinear(t, n, address, n.slice)
+                let b = bilinear(t, n, address + n.dz, n.slice + 1)
+                let value = interpolate(a, b, n.fz)
+                if value.is_finite() { maxima[c] = maxima[c].max(value) }
+            }
+        } else {
+            let ix = sx.clamp(0.0, p.bounds.x - 1.0).to_u64()
+            let iy = sy.clamp(0.0, p.bounds.y - 1.0).to_u64()
+            let iz = sz.clamp(0.0, p.bounds.z - 1.0).to_u64()
+            let address = ((iz * t.height + iy) * t.width + ix) * p.stride
+            if iz < t.missing.len() && t.missing[iz] {
+                // Missing sections contribute neither light nor opacity.
+            } else if p.mode == .Volume {
+                // Emission and absorption depend on the combined colour at
+                // each depth. Scale opacity with the physical step length.
+                let signal = Sample3 {}
+                for channel in p.active {
+                    add_signal(mut signal, channel, intensity(t, address + channel.index))
+                }
+                let sample = saturated(signal)
+                let level = sample.r.max(sample.g).max(sample.b)
+                let tau = density * level * level
+                let weight = remaining * tau / (1.0 + tau)
+                result.r += weight * sample.r
+                result.g += weight * sample.g
+                result.b += weight * sample.b
+                remaining -= weight
+                if remaining < 0.001 { break }
+            } else {
+                for c in 0..p.active.len() {
+                    let value = intensity(t, address + p.active[c].index)
+                    if value.is_finite() { maxima[c] = maxima[c].max(value) }
+                }
+            }
+        }
+        sx += dx
+        sy += dy
+        sz += dz
+    }
+    if p.mode != .Volume {
+        for c in 0..p.active.len() { add_signal(mut result, p.active[c], maxima[c]) }
+    }
+    saturated(result)
+}
+
+priv fn volume_dimensions_ok(t: VolumeTexture, width: u64, height: u64) -> bool {
+    if t.width == 0 || t.height == 0 || t.depth == 0 ||
+        width == 0 || height == 0 || width > 16384 || height > 16384 { return false }
+    if t.components == 0 || (!t.pixels.is_empty() && !t.original32.is_empty()) { return false }
+    let stride = t.components
+    let len = if t.pixels.is_empty() { t.original32.len() } else { t.pixels.len() }
+    len / stride / t.width / t.height == t.depth && t.width * t.height * t.depth * stride == len
+}
+
+priv fn render_rows(t: VolumeTexture, p: Projection, width: u64, height: u64, start: u64, mut rgba: [u8]) {
+    let maxima = Vec.filled<f64>(p.active.len(), 0.0)
+    for row in 0..(rgba.len() / (width * 4)) {
+        let y = start + row
+        let v = y.to_f64() + 0.5 - height.to_f64() * 0.5
+        for x in 0..width {
+            let u = x.to_f64() + 0.5 - width.to_f64() * 0.5
+            let result = trace(t, p, u, v, mut maxima.view_of_mut())
+            let offset = (row * width + x) * 4
+            rgba[offset] = (result.r + 0.5).to_u8()
+            rgba[offset + 1] = (result.g + 0.5).to_u8()
+            rgba[offset + 2] = (result.b + 0.5).to_u8()
+            rgba[offset + 3] = 255
+        }
+    }
+}
+
+priv fn project_volume(t: VolumeTexture, camera: Camera, width: u64, height: u64, interactive: bool) -> Vec<u8> {
+    if !volume_dimensions_ok(t, width, height) { return [] }
+    let p = projection(t, camera, width, height, interactive)
+    let rgba = Vec.zeroed_u8(width * height * 4)
+    render_rows(t, p, width, height, 0, mut rgba.view_of_mut())
+    move rgba
+}
+
+pub fn project_volume_parallel(t: VolumeTexture, camera: Camera, width: u64, height: u64,
+                               interactive: bool) -> Vec<u8> needs { std.tasks.Tasks } {
+    let rows = 4u64
+    if height <= rows { return project_volume(t, camera, width, height, interactive) }
+    if !volume_dimensions_ok(t, width, height) { return [] }
+    let p = projection(t, camera, width, height, interactive)
+    let rgba = Vec.zeroed_u8(width * height * 4)
+    std.tasks.par_for_chunks_mut(mut rgba.view_of_mut(), rows * width * 4) { index, mut chunk =>
+        render_rows(t, p, width, height, index * rows, mut chunk)
+    }
+    move rgba
+}

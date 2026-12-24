@@ -1,0 +1,268 @@
+namespace viewer
+
+impl ui.App<Msg> for State {
+    fn draw(s: State, mut v: ui.View<Msg>) {
+        let has_doc = s.doc.handle != 0
+        let width = v.width()
+        v.stack("root", ui.Box { h: .Fill, style: fill(mut v, if has_doc { CANVAS } else { WELCOME_BG }) }) { mut v =>
+            v.col("window", ui.Box { h: .Fill }) { mut v =>
+                if has_doc {
+                    header(s, mut v, width)
+                    v.row("workspace", ui.Box { h: .Fill }) { mut v =>
+                        v.col("viewer", ui.Box { h: .Fill }) { mut v =>
+                            toolbar(s, mut v)
+                            draw_viewport(s, mut v)
+                            if has_transport(s) { transport(s, mut v) }
+                        }
+                        if s.inspector_visible { sidebar(s, mut v) }
+                    }
+                    status(s, mut v)
+                } else {
+                    welcome(s, mut v)
+                }
+            }
+            let modal = s.dialog != .Closed || s.tools.active || !s.error.is_empty()
+            if modal {
+                let movie = s.tools.movie_active && s.error.is_empty()
+                let tuning = s.dialog == .Tune && s.error.is_empty()
+                let dim: f32 = if tuning { 0.0 } else if movie { 0.08 } else { SCRIM_ALPHA }
+                let padding = if tuning {
+                    ui.Insets { top: HEADER_HEIGHT, bottom: STATUS_HEIGHT, left: 0.0, right: 0.0 }
+                } else { ui.Insets.all(if movie { 32.0 } else { GAP_M }) }
+                let backdrop = v.style(ui.Style { overlay: true, bg: .Some(rgba(CANVAS, dim)) })
+                v.col("backdrop", ui.Box {
+                    h: .Fill, align: if tuning { .End } else { .Center }, justify: if movie { .End } else { .Center },
+                    style: backdrop, pad: padding,
+                }) { mut v =>
+                    v.key(.Escape, ui.Mods {}, .Escape)
+                    if !s.error.is_empty() { error_panel(s, mut v) }
+                    else if s.tools.active { draw_tools(s, mut v) }
+                    else if s.dialog == .Path { open_panel(s, mut v) }
+                    else if s.dialog == .Info { info_panel(s, mut v) }
+                    else if s.dialog == .Tune { tune_panel(s, mut v) }
+                }
+            }
+            if !modal {
+                v.key(.Escape, ui.Mods {}, .Escape)
+                shortcuts(s, mut v)
+            }
+        }
+    }
+
+    fn on(mut s: State, msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+        if msg is .CoordinateFocus(active) { coordinate_focus(mut s, false, active); return }
+        if msg is .TimeFocus(active) { coordinate_focus(mut s, true, active); return }
+        update_viewer(mut s, msg)
+        // The inspector can disappear before its field delivers Blur.
+        // Playback's time field is independent and remains editable.
+        if !s.inspector_visible { s.coordinate_focused = false }
+    }
+}
+
+priv fn coordinate_focus(mut s: State, time: bool, active: bool) {
+    if time { s.time_focused = active } else { s.coordinate_focused = active }
+    // An empty value is valid only while editing. Show the requested or
+    // loaded coordinate again when the user leaves its field.
+    let editing_time = s.edit_axis == s.time_axis
+    if !active && time == editing_time {
+        s.edit_axis = std.u64.MAX
+        s.edit_value = ""
+    }
+}
+
+priv fn shortcuts(s: State, mut v: ui.View<Msg>) {
+    // Blood normalizes the primary Ctrl modifier to cmd on Linux and Windows.
+    let command = ui.Mods { cmd: true }
+    v.key(.Char { ch: 'o' }, command, .Open)
+    if s.doc.handle == 0 { return }
+    v.key(.Char { ch: 'r' }, command, .Reload)
+    v.key(.Char { ch: 'i' }, command, .FileInfo)
+    v.key(.Char { ch: 'i' }, ui.Mods { shift: true, ..command }, .Inspector)
+    v.key(.Char { ch: 'e' }, command, .Tool(.Export))
+    v.key(.Char { ch: '0' }, command, .Fit)
+    v.key(.Char { ch: '1' }, command, .Actual)
+    v.key(.Char { ch: '=' }, command, .Zoom(1.2))
+    v.key(.Char { ch: '-' }, command, .Zoom(0.8333333))
+    // Blood evaluates window bindings before its native field editor.
+    if s.coordinate_focused || s.time_focused { return }
+    if has_transport(s) {
+        // Enabled buttons own Space via on_key. Playback is the window
+        // fallback when the user is working on the image.
+        v.key(.Space, ui.Mods {}, .Play)
+        v.key(.Left, ui.Mods {}, .Navigate(s.time_axis, false))
+        v.key(.Right, ui.Mods {}, .Navigate(s.time_axis, true))
+    }
+    if !s.is_3d && s.z_axis < s.coords.len() {
+        v.key(.Up, ui.Mods {}, .Navigate(s.z_axis, true))
+        v.key(.Down, ui.Mods {}, .Navigate(s.z_axis, false))
+    }
+}
+
+// Three aligned optical sections. The small and large versions share geometry.
+priv fn optical_stack(mut v: ui.View<Msg>, size: f32) {
+    v.canvas_static("stack", ui.Size { w: size, h: size }) { mut c =>
+        let center = size / 2.0
+        for i in 0..3u64 {
+            let tint = match i { 0 => MARK_FAR, 1 => MARK_MIDDLE, _ => MARK_NEAR }
+            let y = size * (0.70 - i.to_f32() * 0.20)
+            let ink = ui.canvas.StrokeStyle { width: (size * 0.0625).max(1.5), ink: rgb(tint), caps: ui.CAP_ROUND }
+            let left = ui.canvas.Pt.new(size * 0.08, y)
+            let right = ui.canvas.Pt.new(size * 0.92, y)
+            let low = ui.canvas.Pt.new(center, y + size * 0.21)
+            c.line(left, low, ink)
+            c.line(low, right, ink)
+            if i == 2 {
+                let high = ui.canvas.Pt.new(center, y - size * 0.21)
+                c.line(left, high, ink)
+                c.line(high, right, ink)
+                let glass = rgba(tint, 0.13)
+                c.tri_solid(left, high, right, glass, 0)
+                c.tri_solid(left, low, right, glass, 0)
+                let lens = ui.canvas.StrokeStyle { width: size * 0.10, ink: rgb(MARK_FOCUS), caps: ui.CAP_ROUND }
+                c.line(ui.canvas.Pt.new(center - size * 0.05, y), ui.canvas.Pt.new(center + size * 0.05, y), lens)
+            }
+        }
+    }
+    v.decorative()
+}
+
+priv fn separator(mut v: ui.View<Msg>) {
+    v.rect("separator", ui.Box { w: .Fixed(1.0), h: .Fixed(18.0), style: fill(mut v, DIVIDER) })
+}
+
+// The end of a name often contains the acquisition index and file type.
+fn document_title(mut v: ui.View<Msg>, name: str, width: f32, size: f32 = TYPE_SECTION, bold: bool = true) -> str {
+    let face = ui.Font.sized(size, if bold { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+    if v.measure_text(name, face) <= width { return name.clone() }
+    let start = name.floor_char_boundary(name.len().saturating_sub(14))
+    let suffix = name[start..name.len()]
+    let room = width - v.measure_text(suffix, face)
+    if room < size * 2.0 { return fit_title(mut v, name, width, size, bold) }
+    let prefix = fit_title(mut v, name, room, size, bold)
+    "$prefix$suffix"
+}
+
+priv fn header(s: State, mut v: ui.View<Msg>, width: f32) {
+    // Blood draws under the unified macOS toolbar. Its native buttons
+    // extend to x = 80 pt, before the usual header padding.
+    let window_controls: f32 = if std.os.target_os() == 1 { 80.0 } else { 0.0 }
+    let pad = ui.Insets { left: window_controls + GAP_L, right: GAP_L, top: 0.0, bottom: 0.0 }
+    v.row("header", ui.Box {
+        h: .Fixed(HEADER_HEIGHT), align: .Center, gap: GAP_S, pad, style: fill(mut v, HEADER_BG),
+    }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, HEADER_HEIGHT - 1.0, width, 1.0), fill: rgb(DIVIDER) })
+        optical_stack(mut v, 24.0)
+        icon_action(mut v, "open", ActionIcon { name: "folder", fallback: "↗", title: "Open" }, .Open, INK)
+        separator(mut v)
+        v.spacer("inset", .Fixed(GAP_XS), .Fixed(1.0))
+        let full = short_name(s.path)
+        // Reserve space for both groups of actions before fitting the name.
+        let file = document_title(mut v, full, (width - window_controls - 432.0).max(160.0))
+        label(mut v, "file", file, TYPE_SECTION, INK, true)
+        v.describe(0, full)
+        v.space()
+        icon_action(mut v, "details", ActionIcon { name: "info.circle", fallback: "i", title: "File info" },
+                    .FileInfo, MUTED)
+        icon_action(mut v, "inspector", ActionIcon { name: "sidebar.right", fallback: "◫" },
+                    .Inspector, if s.inspector_visible { INK } else { MUTED }, true, s.inspector_visible)
+        primary_icon(mut v, "export", ActionIcon { name: "square.and.arrow.up", fallback: "↑", title: "Export" },
+                     .Tool(.Export))
+    }
+}
+
+priv fn welcome(s: State, mut v: ui.View<Msg>) {
+    v.col("welcome", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: GAP_M }) { mut v =>
+        optical_stack(mut v, 80.0)
+        v.spacer("before", .Fixed(1.0), .Fixed(GAP_XS))
+        label(mut v, "title", if s.busy { "Opening image…" } else { "ND2 Viewer" }, TYPE_WELCOME, INK, true)
+        if !s.busy {
+            label(mut v, "types", "Open a Nikon ND2 or ZEISS CZI image.", TYPE_SECTION, MUTED, false)
+            v.spacer("after", .Fixed(1.0), .Fixed(GAP_XS))
+            primary_icon(mut v, "open", ActionIcon { name: "folder", fallback: "↗", title: "Open file…" }, .Open)
+            let shortcut = if std.os.target_os() == 1 { "⌘O" } else { "Ctrl + O" }
+            label(mut v, "shortcut", shortcut, TYPE_NOTE, DIM, false)
+        }
+    }
+}
+
+priv fn error_panel(s: State, mut v: ui.View<Msg>) {
+    v.col("error", ui.Box { w: .Fixed(480.0), pad: ui.Insets.all(INSET), gap: GAP_L, style: panel_style(mut v) }) { mut v =>
+        v.describe_dialog()
+        v.row("heading", ui.Box.row(GAP_S)) { mut v =>
+            symbol(mut v, "warning", "exclamationmark.triangle", "!", TYPE_TITLE, WARNING)
+            let title = if s.doc.handle == 0 { "Couldn’t open image" } else { "Viewer error" }
+            label(mut v, "title", title, TYPE_TITLE, INK, true)
+        }
+        v.text_box("reason", shorten(s.error, 640), .Fill, .Hug, type_style(mut v, TYPE_BODY, INK, false))
+        v.row("footer", ui.Box { justify: .End }) { mut v =>
+            action(mut v, "dismiss", "Dismiss", .Dismiss, true)
+        }
+    }
+}
+
+priv fn open_panel(s: State, mut v: ui.View<Msg>) {
+    v.col("open", ui.Box { w: .Fixed(560.0), pad: ui.Insets.all(INSET), gap: GAP_L, style: panel_style(mut v) }) { mut v =>
+        v.describe_dialog()
+        label(mut v, "title", "Open an ND2 or CZI file", TYPE_TITLE, INK, true)
+        v.field("path", "File path", s.pick_path, field_spec(mut v, .Fill)) { move text => .Path(move text) }
+        v.key(.Enter, ui.Mods {}, .ConfirmPath)
+        v.row("footer", ui.Box { gap: GAP_S, justify: .End }) { mut v =>
+            action(mut v, "cancel", "Cancel", .Escape, false)
+            action(mut v, "open", "Open", .ConfirmPath, true)
+        }
+    }
+}
+
+pub fn toolbar(s: State, mut v: ui.View<Msg>) {
+    v.row("toolbar", ui.Box {
+        h: .Fixed(TOOLBAR_HEIGHT), pad: ui.Insets.xy(GAP_L, 0.0), align: .Center, gap: GAP_S, style: fill(mut v, TOOLBAR_BG),
+    }) { mut v =>
+        v.row("dimensions", segments(mut v)) { mut v =>
+            if s.z_axis < s.coords.len() {
+                choice(mut v, "2d", "2D", .View3D(false), !s.is_3d)
+                choice(mut v, "3d", "3D", .View3D(true), s.is_3d)
+            } else {
+                locked_choice(mut v, "2d", "2D")
+                inactive_choice(mut v, "3d-disabled", "3D")
+            }
+        }
+        separator(mut v)
+        if s.is_3d {
+            v.row("projection", segments(mut v)) { mut v =>
+                choice(mut v, "balanced", "Balanced", .Projection(.Balanced), s.camera.mode == .Balanced)
+                choice(mut v, "volume", "Volume", .Projection(.Volume), s.camera.mode == .Volume)
+                choice(mut v, "detail", "Detail", .Projection(.Detail), s.camera.mode == .Detail)
+            }
+        } else {
+            icon_action(mut v, "roi", ActionIcon { name: "crop", fallback: "□", title: "Draw ROI" },
+                        .ToggleRoi, if s.viewport.drawing { INK } else { MUTED }, true, s.viewport.drawing)
+            if s.roi.width > 0 {
+                icon_action(mut v, "clear", ActionIcon { name: "xmark.circle", fallback: "×", title: "Clear" },
+                            .ClearRoi, MUTED)
+            }
+        }
+        v.space()
+        zoom_controls(s, mut v)
+        if s.is_3d {
+            icon_action(mut v, "fit", ActionIcon { name: "arrow.counterclockwise", fallback: "↺", title: "Reset" }, .Fit, INK)
+        } else {
+            choice(mut v, "actual", "1:1", .Actual, (s.viewport.zoom - 1.0).abs() < 0.001)
+            icon_action(mut v, "fit", ActionIcon { name: "arrow.up.left.and.arrow.down.right", fallback: "↔", title: "Fit" }, .Fit, INK)
+        }
+    }
+}
+
+priv fn zoom_controls(s: State, mut v: ui.View<Msg>) {
+    let ratio = if s.is_3d { s.camera.zoom } else { s.viewport.zoom.to_f64() }
+    let smaller = if s.is_3d { s.camera.zoom > MIN_3D_ZOOM } else { s.viewport.zoom > MIN_ZOOM }
+    let larger = if s.is_3d { s.camera.zoom < MAX_3D_ZOOM } else { s.viewport.zoom < MAX_ZOOM }
+    v.row("zoom", segments(mut v)) { mut v =>
+        icon_action(mut v, "minus", ActionIcon { name: "minus", fallback: "−" }, .Zoom(0.8333333), INK, smaller, false, true)
+        let value = std.text.fmt_f64_fixed(ratio * 100.0, if ratio < 0.01 { 1 } else { 0 })
+        let style = v.style(ui.Style {
+            font: ui.Font.sized(TYPE_NOTE, ui.FACE_TABULAR_MONO), text_align: .Some(.Center), color: .Some(rgb(INK)),
+        })
+        v.text_box("percent", "$value%", .Fixed(54.0), .Fixed(H_SEGMENT), style)
+        icon_action(mut v, "plus", ActionIcon { name: "plus", fallback: "+" }, .Zoom(1.2), INK, larger, false, true)
+    }
+}

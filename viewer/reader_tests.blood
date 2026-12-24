@@ -1,0 +1,35 @@
+namespace viewer
+
+test "Nikon metadata keeps significant bits, physical spacing and COLORREF byte order" {
+    let info = nikon_info(NikonSections {
+        attrs: r#"{"widthPx":12,"heightPx":9,"bitsPerComponentInMemory":16,"bitsPerComponentSignificant":12,"componentCount":2}"#,
+        metadata: r#"{"channels":[{"channel":{"name":"Red","colorRGB":255},"volume":{"axesCalibration":[0.25,0.5,1.0],"axesCalibrated":[true,true,false]}},{"channel":{"name":"Green","colorRGB":[0,255,0]}}]}"#,
+    })?
+    assert info.width == 12 && info.height == 9 && info.bits == 12 && info.storage_bits == 16
+    assert info.dx == 0.25 && info.dy == 0.5 && info.dz == 0.0
+    assert info.channels[0].name == "Red" && info.channels[0].color == 0xff0000
+    assert info.channels[1].color == 0x00ff00
+}
+
+test "Nikon dimensions must be valid before allocating a plane" {
+    assert (try nikon_info(NikonSections { attrs: "{}" })).is_err()
+    let huge = Info { width: std.u64.MAX, height: 100, channels: [ChannelInfo {}] }
+    assert (try plane_length(huge)).is_err()
+}
+
+test "Raw words preserve unsigned precision, negative values and nonfinite floats" {
+    let unsigned = Frame { width: 2, height: 1, channels: 1, original32: [1, 0xffffffff] }
+    assert sample_count(unsigned) == 2 && sample_value(unsigned, 1) == 4294967295.0
+    let floating = Frame {
+        width: 4, height: 1, channels: 1, floating: true,
+        original32: [0xbf800000, 0x3f800000, 0x7fc00001, 0x7f800000],
+    }
+    assert sample_value(floating, 0) == -1.0 && sample_value(floating, 1) == 1.0
+    assert sample_value(floating, 2).is_nan() && !sample_value(floating, 3).is_finite()
+}
+
+test "Reader errors name the dynamic axes and coordinates" {
+    let info = Info { axes: [reader_axis("NETimeLoop", 5, 0), reader_axis("ZStackLoop", 10, 1)] }
+    let error = coordinate_error(info, [1, 4], ReadError { message: "missing plane" })
+    assert error.message.contains("Time=1, Z=4") && error.message.contains("missing plane")
+}

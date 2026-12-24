@@ -1,0 +1,15 @@
+libCZI
+======
+
+ND2 Viewer uses the shared libCZI library to read CZI images.
+Copyright (C) 2017 Carl Zeiss Microscopy GmbH.
+
+libCZI and its use in ND2 Viewer are covered by the GNU Lesser General
+Public License, version 3 or later (LGPL-3.0-or-later). The accompanying
+LICENSES/LGPL-3.0-or-later.txt contains both the LGPLv3 and the GPLv3.
+
+The pinned builds use the following libCZI source and Windows vcpkg port.
+Builds using a separately supplied libCZI installation may differ.
+
+https://github.com/ZEISS/libczi/tree/820597d1b7db5f60b5eb051f44e750057830b91b
+https://github.com/microsoft/vcpkg/tree/fa53f2bafd184d00a0441df3bc760e28668893c9/ports/libczi

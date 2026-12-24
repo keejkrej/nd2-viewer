@@ -1,0 +1,75 @@
+name: Windows viewer
+
+on:
+  pull_request:
+    branches: [main]
+    paths: &viewer
+      - .github/workflows/windows.yml
+      - package.blood
+      - package.lock
+      - viewer/**
+      - native/**
+      - notices/**
+      - scripts/*.ps1
+      - scripts/fetch-blood-samples.py
+      - tests/blood/**
+  push:
+    branches: [main]
+    paths: *viewer
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      PYTHONUTF8: '1'
+      ND2_TEST_FFMPEG: '1'
+      # Use Direct3D 12's software adapter on the hosted runner.
+      BLOOD_UI_FORCE_WARP: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify public samples, x64 runtime and FFmpeg
+        run: python tests/blood/windows_ci.py prepare
+
+      - name: Build and test the x64 viewer with Nikon and libCZI
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          $env:PATH = "$env:ProgramFiles\LLVM\bin;$env:PATH"
+          $env:VCPKG_ROOT = $env:VCPKG_INSTALLATION_ROOT
+          ./scripts/build-blood.ps1 -Test
+
+      - name: Package both runtime configurations
+        shell: pwsh
+        run: |
+          ./scripts/package-blood.ps1 -OutputDir "$env:RUNNER_TEMP\packages"
+          ./scripts/package-blood.ps1 -IncludeNikonRuntime -OutputDir "$env:RUNNER_TEMP\packages"
+
+      - name: Test the extracted viewers, including 2D, 3D and native window startup
+        run: python tests/blood/windows_ci.py verify
+
+      - name: Keep the SDK-free build, tested file hashes and public sample views
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-x64
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+          path: |
+            ${{ runner.temp }}/verified/viewer-without-sdk.zip
+            ${{ runner.temp }}/verified/viewer-without-sdk.zip.sha256
+            ${{ runner.temp }}/verified/bundled-files.sha256
+            ${{ runner.temp }}/verified/bundled/README.txt
+            ${{ runner.temp }}/verified/bundled/notices/nd2-runtime/NOTICE.txt
+            ${{ runner.temp }}/verified/bundled/notices/nd2-runtime/CODECS.txt
+            ${{ runner.temp }}/verified/train_TR67_Inj7_fr50-first.png
+            ${{ runner.temp }}/verified/train_TR67_Inj7_fr50-balanced.png

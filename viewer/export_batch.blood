@@ -1,0 +1,107 @@
+namespace viewer
+
+// All files in a TIFF set or movie/report pair share one destination
+// directory. Stage there so replacement and rollback never cross filesystems.
+priv struct ExportFile {
+    path: str
+    staged: str
+    backup: str
+    before: Option<std.sys.Stat>
+    installed: Option<std.sys.Stat> = .None
+    backed_up: bool = false
+    retire: bool = false
+}
+
+priv struct ExportBatch {
+    directory: str = ""
+    files: Vec<ExportFile> = []
+    keep_backups: bool = false
+}
+
+priv fn output_state(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { ProcessingError } {
+    if path.is_empty() { fail ProcessingError { message: "Choose an output file." } }
+    let entry = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        std.sys.IoError { kind, .. } => fail ProcessingError { message: "Cannot access $path. ${kind.message()}" }
+    }
+    if entry.kind != .File {
+        fail ProcessingError { message: "Choose a regular file. $path is a folder, link or special file." }
+    }
+    .Some(entry)
+}
+
+priv fn begin_export(paths: Vec<str>) -> ExportBatch needs { std.sys.Fs } fails { ProcessingError } {
+    if paths.is_empty() { fail ProcessingError { message: "Choose an export format." } }
+    let flavor = std.path.host_flavor()
+    let parent = file_directory(paths[0])
+    let (pid, nonce) = std.sys.Fs.temp_seed(paths[0])
+    let directory = std.path.join_in(flavor, parent, ".nd2-export-${pid}-${nonce}")
+    let files = Vec.with_capacity<ExportFile>(paths.len())
+    for i in 0..paths.len() {
+        files.push(ExportFile {
+            path: paths[i].clone(), before: output_state(paths[i])?,
+            staged: std.path.join_in(flavor, directory, "new-$i"),
+            backup: std.path.join_in(flavor, directory, "original-$i"),
+        })
+    }
+    std.sys.Fs.create_dir_mode(directory, 448) catch {
+        std.sys.IoError { kind, .. } => fail ProcessingError { message: "Cannot export to $parent. ${kind.message()}" }
+    }
+    ExportBatch { directory, files }
+}
+
+priv fn discard_export(batch: ExportBatch) needs { std.sys.Fs } {
+    if batch.keep_backups || batch.directory.is_empty() { return }
+    // Only our private directory is disposable. Preserve a failure from the
+    // export itself if the disk also refuses scratch cleanup.
+    let _ = (try std.sys.Fs.remove_tree(batch.directory)).is_ok()
+}
+
+priv fn publish_file(mut file: ExportFile) needs { std.sys.Fs } fails { ProcessingError } {
+    // A long-running movie export cannot approve overwriting a new file
+    // that appeared while the encoder was running.
+    if output_state(file.path)? != file.before {
+        fail ProcessingError { message: "${file.path} changed during export. Choose the destination again." }
+    }
+    try {
+        if file.before.is_some() {
+            std.sys.Fs.rename(file.path, file.backup)?
+            file.backed_up = true
+        }
+        if !file.retire {
+            let staged = std.sys.Fs.stat(file.staged)?
+            std.sys.Fs.rename(file.staged, file.path)?
+            file.installed = .Some(staged)
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => fail ProcessingError { message: "Cannot save ${file.path}. ${kind.message()}" }
+    }
+}
+
+priv fn restore_file(file: ExportFile) -> bool needs { std.sys.Fs } {
+    if file.installed is .Some(staged) {
+        // Never remove another writer's replacement during rollback.
+        let current = std.sys.Fs.stat(file.path) catch { std.sys.IoError { .. } => return false }
+        if current.file_id() != staged.file_id() || current.len != staged.len || current.modified != staged.modified { return false }
+        if !file.backed_up { return (try std.sys.Fs.remove(file.path)).is_ok() }
+    } else if file.backed_up && (std.sys.Fs.exists(file.path) ?? true) {
+        return false
+    }
+    !file.backed_up || (try std.sys.Fs.rename(file.backup, file.path)).is_ok()
+}
+
+priv fn publish_export(mut batch: ExportBatch) needs { std.sys.Fs } fails { ProcessingError } {
+    for i in 0..batch.files.len() {
+        publish_file(mut batch.files[i]) catch {
+            ProcessingError { message } => {
+                for j in 0..=i {
+                    if !restore_file(batch.files[i - j]) { batch.keep_backups = true }
+                }
+                if batch.keep_backups {
+                    fail ProcessingError { message: "$message Recovery files remain in ${batch.directory}." }
+                }
+                fail ProcessingError { message }
+            }
+        }
+    }
+}

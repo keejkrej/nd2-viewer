@@ -1,0 +1,445 @@
+namespace viewer
+
+priv fn tool_fixture() -> State {
+    let info = Info {
+        axes: [Axis { name: "Time", kind: "time", size: 7 }, Axis { name: "Z", kind: "z", size: 4 }],
+        channels: [ChannelInfo { name: "Cy5" }], width: 4, height: 2, bits: 8,
+    }
+    let frame = Frame { width: 4, height: 2, channels: 1, pixels: [2, 2, 200, 3, 0, 0, 200, 0] }
+    let channels = default_channels(info)
+    let pixels = render_frame(frame, channels)
+    State {
+        path: "/images/timeline.nd2", doc: Document { info }, coords: [5, 2], frame, channels,
+        time_axis: 0, z_axis: 1, playing: true, pixels, pixel_width: 4, pixel_height: 2,
+        roi: Roi { x: 1, y: 0, width: 2, height: 2 },
+    }
+}
+
+test "export validates the time range before offering a destination" {
+    provide { ui.desktop.Host.Memory } {
+        let s = tool_fixture()
+        tool_message(mut s, .Export)
+        tool_message(mut s, .Page(.Movie))
+        assert !s.playing && s.tools.active
+        assert s.tools.estimated_bytes_per_pixel > 0.0
+        assert movie_options(s)? == (MovieSettings { start: 0, end: 6, step: 1 })
+        assert ui.desktop.MemoryDesktopCtrl.save_calls().is_empty()
+        tool_message(mut s, .Edit(.Start, "3"))
+        tool_message(mut s, .Edit(.End, "2"))
+        assert movie_input(s) is .Invalid(.End, _)
+        assert (try choose_export(mut s)).is_err()
+        tool_message(mut s, .Edit(.Start, ""))
+        assert movie_input(s) is .Invalid(.Start, _)
+        tool_message(mut s, .Edit(.Start, "3"))
+        tool_message(mut s, .Edit(.End, "7"))
+        assert (try choose_export(mut s)).is_err()
+        tool_message(mut s, .Edit(.End, "6"))
+        tool_message(mut s, .Edit(.Step, "0"))
+        assert movie_input(s) is .Invalid(.Step, _)
+        assert (try choose_export(mut s)).is_err()
+        tool_message(mut s, .Edit(.Step, "2"))
+        tool_message(mut s, .Edit(.Fps, "NaN"))
+        assert movie_input(s) is .Invalid(.Fps, _)
+        assert (try choose_export(mut s)).is_err()
+        assert ui.desktop.MemoryDesktopCtrl.save_calls().is_empty()
+        tool_message(mut s, .Edit(.Fps, "12.5"))
+        tool_message(mut s, .Region(true))
+        tool_message(mut s, .Continue)
+        assert s.tools.task == .Choose
+        choose_export(mut s)?
+        let saves = ui.desktop.MemoryDesktopCtrl.save_calls()
+        assert saves.len() == 1 && saves[0].allowed_extensions == ["mp4"]
+        assert saves[0].default_name == .Some("timeline_Z3_roi_x1_y0_w2_h2_movie_start3_end6_step2.mp4")
+        assert s.tools.path.is_empty() && !s.tools.movie_active
+    }
+}
+
+test "tools respect 3D and single-plane availability and reset on close" {
+    let s = tool_fixture()
+    s.is_3d = true
+    s.time_axis = std.u64.MAX
+    tool_message(mut s, .Export)
+    for disabled in [ToolPage.Tiff, ToolPage.Bundle, ToolPage.Movie] {
+        tool_message(mut s, .Page(disabled))
+        assert s.tools.page == .Png
+    }
+    tool_message(mut s, .Region(true))
+    assert tool_region(s) == (Roi {})
+    tool_message(mut s, .Cancel)
+    assert !s.tools.active && s.tools.task == .Idle
+}
+
+test "export stays on Full until an in-bounds 2D region is available" {
+    let s = tool_fixture()
+    let valid = s.roi
+    tool_message(mut s, .Export)
+    assert !s.tools.crop && has_region(s)
+    for roi in [Roi {}, Roi { width: 1 }, Roi { x: 4, width: 1, height: 1 },
+                Roi { y: 1, width: 2, height: 2 }, Roi { x: 1, width: std.u64.MAX, height: 2 }] {
+        s.roi = roi
+        tool_message(mut s, .Region(true))
+        assert !has_region(s) && !s.tools.crop && tool_region(s) == (Roi {})
+        assert export_size(s) == (4u64, 2u64)
+    }
+    s.roi = valid
+    tool_message(mut s, .Region(true))
+    assert s.tools.crop && tool_region(s) == valid && export_size(s) == (2u64, 2u64)
+    tool_message(mut s, .Region(false))
+    assert !s.tools.crop && has_region(s) && export_size(s) == (4u64, 2u64)
+}
+
+test "ZIP picker suggests a cropped archive and manual saves touch only the archive" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        let dir = std.r#test.TempDir.with_prefix("nd2.frames β-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let s = tool_fixture()
+        s.path = dir.join("source.nd2")?
+        std.sys.write_text(s.path, "source")?
+        let path = dir.join("bundle.zip")?
+        let channel = dir.join("bundle_C1_Cy5.tif")?
+        std.sys.write_text(channel, "previous TIFF")?
+        tool_message(mut s, .Export)
+        tool_message(mut s, .Region(true))
+        choose_export(mut s)?
+        let saves = ui.desktop.MemoryDesktopCtrl.save_calls()
+        assert saves.len() == 1 && saves[0].allowed_extensions == ["zip"]
+        let suggestion = "source_Time6_Z3_roi_x1_y0_w2_h2.zip"
+        assert saves[0].directory == .Some(dir.path()) && saves[0].default_name == .Some(suggestion.clone())
+        assert s.tools.path.is_empty() && s.tools.task == .Idle
+        ui.desktop.MemoryDesktopCtrl.set_next_error(.Some(.Unsupported))
+        choose_export(mut s)?
+        assert s.tools.destination == .Manual && s.tools.path == dir.join(suggestion)?
+        tool_message(mut s, .Edit(.Path, dir.join("bundle.png")?))
+        assert (try check_destination(mut s)).is_err()
+        tool_message(mut s, .Edit(.Path, dir.join("bundle")?))
+        assert check_destination(mut s)? && s.tools.path == path
+        save_still(mut s)?
+        assert !s.tools.active && s.notice == "Saved bundle.zip"
+        let bytes = std.sys.Fs.read(path)?
+        let archive = zip.Archive.from_bytes(bytes.view_of())?
+        assert archive.entries().len() == 2
+        let png = archive.bytes("bundle.png", zip.Options.default())?
+        let tiff = archive.bytes("bundle_C1_Cy5.tif", zip.Options.default())?
+        assert png.len() > 24 && png[19] == 2 && png[23] == 2
+        assert tiff.slice(tiff.len() - 4, tiff.len()) == [2, 200, 0, 200]
+        assert !std.sys.Fs.exists(dir.join("bundle.png")?)?
+        assert std.sys.Fs.read_text(channel)? == "previous TIFF"
+
+        // Manual replacement asks once. An encoding error must retain the old archive.
+        tool_message(mut s, .Export)
+        s.tools.destination = .Manual
+        s.tools.path = path.clone()
+        assert !check_destination(mut s)?
+        assert s.tools.conflicts == [path.clone()] && check_destination(mut s)?
+        s.pixels = [42]
+        assert (try save_still(mut s)).is_err() && s.tools.active
+        assert std.sys.Fs.read(path)? == bytes && std.sys.Fs.read_text(s.path)? == "source"
+        assert std.sys.Fs.read_text(channel)? == "previous TIFF"
+    }
+}
+
+test "standalone TIFF still checks every channel for overwrite conflicts" {
+    provide { std.sys.MemFs } {
+        let s = tool_fixture()
+        s.path = "source.nd2"
+        std.sys.write_text(s.path, "source")?
+        let channel = "frame_C1_Cy5.tif"
+        std.sys.write_text(channel, "previous")?
+        tool_message(mut s, .Export)
+        tool_message(mut s, .Page(.Tiff))
+        s.tools.path = "frame.tif"
+        assert !check_destination(mut s)?
+        assert s.tools.destination == .Confirm && s.tools.conflicts == [channel.clone()]
+        assert std.sys.Fs.read_text(channel)? == "previous"
+        assert check_destination(mut s)?
+        save_still(mut s)?
+        assert std.sys.Fs.read(channel)?[0] == 73 && !std.sys.Fs.exists("frame.tif")?
+        assert std.sys.Fs.read_text(s.path)? == "source"
+    }
+}
+
+test "replacing a movie asks about the existing substitution report" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("nd2-reports-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let s = tool_fixture()
+        s.path = dir.join("source.nd2")?
+        std.sys.write_text(s.path, "source")?
+        let report = dir.join("clip.warnings.txt")?
+        std.sys.write_text(report, "old report")?
+        tool_message(mut s, .Export)
+        tool_message(mut s, .Page(.Movie))
+        s.tools.path = dir.join("clip.mp4")?
+        assert !check_destination(mut s)?
+        assert s.tools.destination == .Confirm && s.tools.conflicts == [report.clone()]
+        tool_message(mut s, .Cancel)
+        assert std.sys.Fs.read_text(report)? == "old report"
+    }
+}
+
+test "the picker and manual path guard the open document and derived outputs" {
+    provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Memory } {
+        let dir = std.r#test.TempDir.with_prefix("nd2-original-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let s = tool_fixture()
+        s.path = dir.join("source.nd2")?
+        std.sys.write_text(s.path, "source")?
+        for page in [ToolPage.Png, ToolPage.Tiff, ToolPage.Bundle, ToolPage.Movie] {
+            tool_message(mut s, .Export)
+            tool_message(mut s, .Page(page))
+            ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(s.path.clone()))
+            choose_export(mut s)?
+            assert (try check_destination(mut s)).is_err()
+            s.tools.destination = .Manual
+            assert (try check_destination(mut s)).is_err()
+            let name = "${page == .Bundle}-${file_suffix(page)}"
+            s.tools.path = dir.join("$name.${file_suffix(page)}")?
+            let output = if page == .Tiff {
+                tiff_paths(s.tools.path, s.doc.info)[0].clone()
+            } else { s.tools.path.clone() }
+            // Windows can require Developer Mode for symbolic links. Hard links
+            // must still exercise both picker and manual paths on every host.
+            if std.r#test.try_make_file_link(output, s.path)? {
+                assert (try check_destination(mut s)).is_err()
+                s.tools.destination = .Setup
+                assert (try check_destination(mut s)).is_err()
+                std.sys.Fs.remove(output)?
+            }
+            s.tools.destination = .Setup
+            std.os.link(s.path, output)?
+            assert (try check_destination(mut s)).is_err()
+            s.tools.destination = .Manual
+            assert (try check_destination(mut s)).is_err()
+            tool_message(mut s, .Cancel)
+            assert std.sys.Fs.read_text(s.path)? == "source"
+        }
+    }
+}
+
+priv fn tools_test_draw(s: State, mut v: ui.View<Msg>) {
+    v.col("overlay", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        if s.tools.active { draw_tools(s, mut v) }
+    }
+}
+
+priv fn tools_test_on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if msg is .Tool(tool) { tool_message(mut s, tool.clone()) }
+    move cmds
+}
+
+test "export controls block invalid movie input until corrected at minimum window size" {
+    let s = tool_fixture()
+    tool_message(mut s, .Export)
+    tool_message(mut s, .Page(.Movie))
+    tool_message(mut s, .Edit(.End, "200"))
+    let scene = ui.Scene.open<Msg>(256, s.window_w, s.window_h)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let metrics = ui.OutlineText {}
+    let _ = scene.step_with(s, mut shell, metrics, tools_test_draw)
+    s.window_w = 920.0
+    s.window_h = 620.0
+    scene.input_with(mut s, .Resize { width: 920.0, height: 620.0 }, tools_test_draw, tools_test_on)
+    let _ = scene.step_with(s, mut shell, metrics, tools_test_draw)
+    let panel = ui.key("overlay").child("export-panel")
+    let run = panel.child("footer").child("continue")
+    let .Some(rect) = scene.rect_of(run) else { assert false; return }
+    assert rect.x >= 0.0 && rect.y >= 0.0 && rect.x + rect.w <= 920.0 && rect.y + rect.h <= 620.0
+    let x = rect.x + rect.w * 0.5
+    let y = rect.y + rect.h * 0.5
+    scene.input_with(mut s, .Down { x, y }, tools_test_draw, tools_test_on)
+    scene.input_with(mut s, .Up { x, y }, tools_test_draw, tools_test_on)
+    scene.input_with(mut s, .Activate { id: run }, tools_test_draw, tools_test_on)
+    scene.input_with(mut s, .Key { key: .Enter }, tools_test_draw, tools_test_on)
+    assert s.tools.task == .Idle && s.tools.end == "200"
+    assert scene.rect_of(panel.child("problem")).is_some()
+    provide { std.sys.Host, std.tasks.PoolTasks, Reader, ui.desktop.Host.Memory } {
+        assert (try choose_export(mut s)).is_err()
+        assert ui.desktop.MemoryDesktopCtrl.save_calls().is_empty()
+        let field = panel.child("timing").child("end").child("input")
+        scene.input_with(mut s, .Focus { id: field }, tools_test_draw, tools_test_on)
+        assert scene.focused() == field
+        scene.input_with(mut s, .Key { key: .Enter }, tools_test_draw, tools_test_on)
+        assert s.tools.task == .Idle
+        scene.input_with(mut s, .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } }, tools_test_draw, tools_test_on)
+        scene.input_with(mut s, .Commit { text: "0", composed: false }, tools_test_draw, tools_test_on)
+        let _ = scene.step_with(s, mut shell, metrics, tools_test_draw)
+        assert s.tools.end == "0" && scene.rect_of(panel.child("problem")).is_none()
+        scene.input_with(mut s, .Key { key: .Enter }, tools_test_draw, tools_test_on)
+        assert s.tools.task == .Choose
+        let encoder = MovieEncoder.empty()
+        defer close_encoder(move encoder)
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.None)
+        assert tick_tools(mut s, mut encoder)
+        assert ui.desktop.MemoryDesktopCtrl.save_calls().len() == 1
+        assert s.tools.task == .Idle && s.tools.active && s.tools.end == "0" && s.tools.path.is_empty()
+        let _ = scene.step_with(s, mut shell, metrics, tools_test_draw)
+        let .Some(ready) = scene.rect_of(run) else { assert false; return }
+        let cx = ready.x + ready.w * 0.5
+        let cy = ready.y + ready.h * 0.5
+        scene.input_with(mut s, .Down { x: cx, y: cy }, tools_test_draw, tools_test_on)
+        scene.input_with(mut s, .Up { x: cx, y: cy }, tools_test_draw, tools_test_on)
+        assert s.tools.task == .Choose
+    }
+    scene.input_with(mut s, .Activate { id: panel.child("footer").child("cancel") }, tools_test_draw, tools_test_on)
+    assert !s.tools.active
+}
+
+test "export Return honors the focused Cancel and Back buttons and never defaults to Replace" {
+    let shell = ui.FakeShell {}
+    let metrics = ui.OutlineText {}
+    let footer = ui.key("overlay").child("export-panel").child("footer")
+    for dest in [Destination.Confirm, Destination.Manual] {
+        let scene = ui.Scene.open<Msg>(256, 920.0, 620.0)
+        scene.prefer(.Instant)
+        let s = tool_fixture()
+        tool_message(mut s, .Export)
+        s.tools.destination = dest
+        if dest == .Confirm { s.tools.conflicts = ["old.tif"] }
+        let _ = scene.step_with(s, mut shell, metrics, tools_test_draw)
+        if dest == .Confirm {
+            scene.input_with(mut s, .Key { key: .Enter }, tools_test_draw, tools_test_on)
+            assert s.tools.task == .Idle && s.tools.destination == .Confirm
+        }
+        scene.input_with(mut s, .Focus { id: footer.child("back") }, tools_test_draw, tools_test_on)
+        assert scene.focused() == footer.child("back")
+        scene.input_with(mut s, .Key { key: .Enter }, tools_test_draw, tools_test_on)
+        assert s.tools.task == .Idle && s.tools.destination == .Setup
+        let _ = scene.step_with(s, mut shell, metrics, tools_test_draw)
+        scene.input_with(mut s, .Focus { id: footer.child("cancel") }, tools_test_draw, tools_test_on)
+        assert scene.focused() == footer.child("cancel")
+        scene.input_with(mut s, .Key { key: .Enter }, tools_test_draw, tools_test_on)
+        assert !s.tools.active && s.tools.task == .Idle
+    }
+}
+
+test "3D exports refine the latest viewport after a resize during setup" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Reader, ui.desktop.Host.Memory } {
+        let dir = std.r#test.TempDir.with_prefix("nd2-resize-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let encoder = MovieEncoder.empty()
+        defer close_encoder(move encoder)
+        let s = tool_fixture()
+        s.is_3d = true
+        s.doc.handle = 1
+        s.volume_channels = s.channels.clone()
+        s.volume = Volume { planes: [s.frame.clone(), s.frame.clone()] }
+        s.texture = prepare_volume(s.volume, s.volume_channels)
+        for page in [ToolPage.Png, ToolPage.Movie] {
+            if page == .Movie && std.sys.Env.var("ND2_TEST_FFMPEG") != .Some("1") { break }
+            let path = dir.join("resized.${file_suffix(page)}")?
+            ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(path.clone()))
+            tool_message(mut s, .Export)
+            tool_message(mut s, .Page(page))
+            tool_message(mut s, .Continue)
+            assert tick_tools(mut s, mut encoder) && s.tools.task == .Save
+            // The interactive texture is small and has the old aspect ratio.
+            resize_viewer(mut s, ui.Size { w: 1024.0, h: 720.0 })
+            render_selection(mut s)
+            assert s.interactive && s.pixel_width == 520
+            resize_viewer(mut s, ui.Size { w: 920.0, h: 620.0 })
+            let (width, height) = projection_size(s.canvas_w, s.canvas_h, false)
+            assert tick_tools(mut s, mut encoder) && !s.interactive && !s.render && s.refine_at == 0
+            assert s.pixel_width == width && s.pixel_height == height && width > 520
+            if page == .Png {
+                let png = image.png_decode(std.sys.Fs.read(path)?, image.Caps {}, .Libpng)?
+                assert png.w.to_u64() == width && png.h.to_u64() == height && png.pixels == s.pixels
+            } else {
+                assert s.tools.movie_active && s.tools.original_width == width && s.tools.original_height == height
+                // Cancel before any frame reads. This fixture has only a texture.
+                tool_message(mut s, .Cancel)
+                assert tick_tools(mut s, mut encoder) && !s.tools.active && !std.sys.Fs.exists(path)?
+            }
+        }
+    }
+}
+
+// Exercise the very same dispatch, picker, frame advance and cleanup path
+// as the native window. The only substitution is the file dialog's response.
+test "optional public ND2 export advances 2D and 3D and restores on every exit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Reader, ui.desktop.Host.Memory } {
+        let encoder = MovieEncoder.empty()
+        defer close_encoder(move encoder)
+        let check = tool_fixture()
+        tool_message(mut check, .Export)
+        tool_message(mut check, .Page(.Movie))
+        tool_message(mut check, .Continue)
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.None)
+        assert tick_tools(mut check, mut encoder)
+        assert check.tools.active && !tool_pending(check.tools) && !check.tools.movie_active
+        if std.sys.Env.var("ND2_TEST_FFMPEG") != .Some("1") { return }
+        let .Some(samples) = std.sys.Env.var_non_empty("ND2_TEST_SAMPLES") else { return }
+        let source = std.path.join_in(std.path.host_flavor(), samples, "dims_z5t3c2y32x32.nd2")
+        let dir = std.r#test.TempDir.with_prefix("nd2-panels-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for is_3d in [false, true] {
+            let s = State { canvas_w: 96.0, canvas_h: 64.0 }
+            let request = LoadRequest { path: source.clone(), width: 96, height: 64, is_3d }
+            accept_selection(mut s, prepare_selection(move request)?)
+            defer close_document(s.doc)
+            assert s.time_axis < s.coords.len() && time_count(s) == 3
+            let original = s.pixels.clone()
+            let coords = s.coords.clone()
+            let elapsed = s.elapsed.clone()
+            let channels = s.channels.clone()
+            let camera = s.camera
+            let mode = if is_3d { "3d" } else { "2d" }
+            for scenario in ["success", "cancel", "failure", "substitute"] {
+                let path = dir.join("$mode-$scenario.mp4")?
+                let report = dir.join("$mode-$scenario.warnings.txt")?
+                if scenario == "success" { std.sys.write_text(report, "old warning")? }
+                ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(path.clone()))
+                s.roi = Roi { x: 1, y: 2, width: 21, height: 17 }
+                tool_message(mut s, .Export)
+                tool_message(mut s, .Page(.Movie))
+                tool_message(mut s, .Region(true))
+                tool_message(mut s, .Edit(.Start, "1"))
+                tool_message(mut s, .Continue)
+                assert tick_tools(mut s, mut encoder) && s.tools.task == .Save
+                if scenario == "success" {
+                    assert tick_tools(mut s, mut encoder) && s.tools.destination == .Confirm
+                    assert s.tools.conflicts == [report.clone()] && std.sys.Fs.read_text(report)? == "old warning"
+                    tool_message(mut s, .Continue)
+                }
+                assert tick_tools(mut s, mut encoder) && s.tools.movie_active
+                assert tick_tools(mut s, mut encoder) && s.coords[s.time_axis] == 1
+                assert s.pixels != original && s.tools.encoded == 1
+                if scenario == "cancel" {
+                    tool_message(mut s, .Cancel)
+                } else if scenario == "failure" {
+                    // Force an encoder failure after one successful visible frame.
+                    abort_movie(mut encoder)
+                } else {
+                    // Ask for a nonexistent SDK coordinate to exercise the movie-
+                    // only substitution policy without corrupting an input file.
+                    if scenario == "substitute" { s.tools.movie.start = 2; s.tools.movie.end = 3 }
+                    let previous = s.pixels.clone()
+                    assert tick_tools(mut s, mut encoder) && s.tools.encoded == 2
+                    assert s.pixels != previous
+                    if scenario == "substitute" {
+                        assert !s.tools.warnings.is_empty()
+                        for i in 0..(s.pixels.len() / 4) {
+                            assert s.pixels[i * 4] == 0 && s.pixels[i * 4 + 1] == 0 && s.pixels[i * 4 + 2] == 0
+                        }
+                    } else { assert s.coords[s.time_axis] == 2 }
+                }
+                assert tick_tools(mut s, mut encoder)
+                assert s.coords == coords && s.pixels == original && !s.tools.movie_active
+                assert s.camera == camera && s.channels == channels && s.elapsed == elapsed
+                if scenario == "cancel" || scenario == "failure" {
+                    assert !std.sys.Fs.exists(path)?
+                    if scenario == "failure" {
+                        assert !s.tools.error.is_empty()
+                        tool_message(mut s, .Cancel)
+                    }
+                } else {
+                    let bytes = std.sys.Fs.read(path)?
+                    assert bytes.len() > 8 && std.text.from_utf8_slice(bytes.view_of()[4..8])? == "ftyp"
+                    if scenario == "substitute" { assert std.sys.Fs.read_text(report)?.contains("Time=3") }
+                    else { assert !std.sys.Fs.exists(report)? }
+                }
+                assert !s.tools.active
+            }
+        }
+    }
+}

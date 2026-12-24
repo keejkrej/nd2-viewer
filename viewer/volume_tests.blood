@@ -1,0 +1,233 @@
+namespace viewer
+
+priv fn render_volume(volume: Volume, channels: Vec<Channel>, camera: Camera,
+                     width: u64, height: u64, interactive: bool) -> Vec<u8> {
+    let texture = prepare_volume(volume, channels)
+    project_volume(texture, camera, width, height, interactive)
+}
+
+priv fn test_stack() -> Volume {
+    let volume = Volume {}
+    for z in 0..3u64 {
+        let samples = Vec.filled<u16>(9, 0)
+        if z == 0 { samples[0] = 255 }
+        if z == 2 { samples[2] = 160 }
+        volume.planes.push(Frame { width: 3, height: 3, channels: 1, pixels: samples })
+    }
+    move volume
+}
+
+test "all viewing modes project both end slices upright" {
+    let volume = test_stack()
+    let channels: Vec<Channel> = [Channel { color: 0x00ff00, high: 255.0 }]
+    let texture = prepare_volume(volume, channels)
+    for mode in [RenderMode.Balanced, RenderMode.Volume, RenderMode.Detail] {
+        let camera = Camera { yaw: 0.0, pitch: 0.0, mode }
+        let pixels = project_volume(texture, camera, 3, 3, false)
+        assert pixels.len() == 36 && pixels[3] == 255
+        assert pixels[1] > pixels[9] && pixels[9] > 0
+        assert pixels[25] == 0 && pixels[33] == 0
+        assert pixels[0] == 0 && pixels[2] == 0
+    }
+    assert volume.planes[2].pixels[2] == 160
+}
+
+test "orbit rotates the Z axis into screen X, reset is repeatable and disabled channels are black" {
+    let volume = test_stack()
+    let channels: Vec<Channel> = [Channel { high: 255.0 }]
+    let initial = render_volume(volume, channels, Camera {}, 32, 32, false)
+    let side = render_volume(volume, channels, Camera { yaw: -90.0, pitch: 0.0 }, 3, 3, true)
+    assert side[0] == 160 && side[8] == 255
+    let enlarged = render_volume(volume, channels, Camera { zoom: 3.0 }, 32, 32, false)
+    assert initial != enlarged
+    assert render_volume(volume, channels, Camera {}, 32, 32, false) == initial
+    let dark = render_volume(volume, [Channel { enabled: false }], Camera {}, 32, 32, false)
+    for i in 0..1024u64 {
+        assert dark[i * 4] == 0 && dark[i * 4 + 3] == 255
+    }
+}
+
+test "pyramid XY spacing and anisotropic Z set the physical cross-section" {
+    let texture = VolumeTexture {
+        width: 4, height: 4, depth: 4, dx: 2.0, dy: 2.0, dz: 4.0,
+        components: 1, channels: [Channel { high: 255.0 }], pixels: Vec.filled(4 * 4 * 4, 255),
+    }
+    let pixels = project_volume(texture, Camera { yaw: 90.0, pitch: 0.0 }, 100, 100, false)
+    let horizontal = 0u64
+    let vertical = 0u64
+    for i in 0..100u64 {
+        if pixels[(50 * 100 + i) * 4] > 0 { horizontal += 1 }
+        if pixels[(i * 100 + 50) * 4] > 0 { vertical += 1 }
+    }
+    assert horizontal == 94 && vertical >= 46 && vertical <= 48
+}
+
+test "bad stack and output sizes are rejected before allocation" {
+    let channels: Vec<Channel> = [Channel {}]
+    assert render_volume(Volume {}, channels, Camera {}, 32, 32, false).len() == 0
+    let volume = test_stack()
+    assert render_volume(volume, channels, Camera {}, std.u64.MAX, 32, false).len() == 0
+    volume.planes[2].height = 5
+    assert prepare_volume(volume, channels).depth == 0
+    let info = Info { width: std.u64.MAX, height: 2, channels: [ChannelInfo {}] }
+    let result = try black_frame(info)
+    assert result.is_err()
+    let replacement = black_frame(Info { width: 2, height: 1, channels: [ChannelInfo {}, ChannelInfo {}] })?
+    assert replacement.pixels == [0, 0, 0, 0]
+}
+
+test "parallel camera rows match the serial projection including a partial final chunk" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let texture = prepare_volume(test_stack(), [Channel { high: 255.0 }])
+        for mode in [RenderMode.Balanced, RenderMode.Volume, RenderMode.Detail] {
+            let camera = Camera { mode, yaw: 73.0, pitch: -22.0 }
+            for preview in [true, false] {
+                assert project_volume_parallel(texture, camera, 25, 19, preview) ==
+                    project_volume(texture, camera, 25, 19, preview)
+            }
+        }
+    }
+}
+
+test "MIP adds independently sampled channels even when maxima share a colour at different Z" {
+    let split = Volume { planes: [
+        Frame { width: 1, height: 1, channels: 2, pixels: [100, 0] },
+        Frame { width: 1, height: 1, channels: 2, pixels: [0, 50] },
+    ] }
+    let together = Volume { planes: [
+        Frame { width: 1, height: 1, channels: 2, pixels: [100, 50] },
+        Frame { width: 1, height: 1, channels: 2, pixels: [0, 0] },
+    ] }
+    let channels: Vec<Channel> = [
+        Channel { high: 200.0, color: 0xff0000 },
+        Channel { high: 200.0, color: 0xff0000, gain: 2.0 },
+    ]
+    for mode in [RenderMode.Balanced, RenderMode.Detail] {
+        let camera = Camera { yaw: 0.0, pitch: 0.0, mode }
+        let image = render_volume(split, channels, camera, 1, 1, false)
+        assert image == [255, 0, 0, 255]
+        assert image == render_volume(together, channels, camera, 1, 1, false)
+        assert image == render_volume(split, channels, camera, 1, 1, true)
+    }
+}
+
+test "detail interpolates the source scalar before windowing and tinting" {
+    let volume = Volume { planes: [
+        Frame { width: 2, height: 1, channels: 1, pixels: [0, 400] },
+        Frame { width: 2, height: 1, channels: 1, pixels: [0, 0] },
+    ] }
+    let camera = Camera { yaw: 0.0, pitch: 0.0, mode: .Detail }
+    let image = render_volume(volume, [Channel { high: 200.0 }], camera, 1, 1, false)
+    assert image == [255, 255, 255, 255]
+}
+
+test "32-bit Z sections share a linear window and preserve large unsigned maxima" {
+    let volume = Volume { planes: [
+        Frame { width: 2, height: 1, channels: 1, original32: [100000, 100001] },
+        Frame { width: 2, height: 1, channels: 1, original32: [100000, 4000000000] },
+    ] }
+    let channel = Channel { low_pct: 0.0, high_pct: 100.0 }
+    auto_volume_channel(volume, 0, mut channel)
+    assert channel.low == 100000.0 && channel.high == 4000000000.0
+    assert render_frame(volume.planes[0], [channel]) == [0, 0, 0, 255, 0, 0, 0, 255]
+    let texture = prepare_volume(volume, [channel])
+    assert texture.original32[3] == 4000000000
+    let image = project_volume(texture, Camera { yaw: 0.0, pitch: 0.0 }, 2, 1, false)
+    assert image == [0, 0, 0, 255, 255, 255, 255, 255]
+    let hist = volume_histogram(volume, 0)
+    assert hist.min == 100000.0 && hist.max == 4000000000.0
+    assert hist.bins[0] == 3 && hist.bins[255] == 1
+}
+
+test "failed movie slices contribute no light or opacity in signed display windows" {
+    let volume = Volume { planes: [
+        Frame { width: 1, height: 1, channels: 1, original32: [0], floating: true },
+        Frame { width: 1, height: 1, channels: 1, original32: [0xbf800000], floating: true },
+    ], missing: [true, false] }
+    let hist = volume_histogram(volume, 0)
+    assert hist.min == -1.0 && hist.max == -1.0 && hist.bins[0] == 1
+    let channel = Channel { low: -1.0, high: 0.0 }
+    for mode in [RenderMode.Balanced, RenderMode.Volume, RenderMode.Detail] {
+        let camera = Camera { yaw: 0.0, pitch: 0.0, mode }
+        assert render_volume(volume, [channel], camera, 1, 1, false) == [0, 0, 0, 255]
+    }
+}
+
+test "off-centre scenes fit and orbit like standalone stacks without changing raw coordinates" {
+    let local = test_stack()
+    let area = PlaneBounds { x: 17, y: 9, width: 3, height: 3 }
+    let canvas = Volume {}
+    for plane in local.planes {
+        let pixels = Vec.filled<u16>(20 * 12, 60000)
+        for row in 0..3u64 {
+            for col in 0..3u64 {
+                pixels[(row + 9) * 20 + col + 17] = plane.pixels[row * 3 + col]
+            }
+        }
+        canvas.planes.push(Frame { width: 20, height: 12, channels: 1, pixels, bounds: area })
+    }
+    let c = Channel { low_pct: 0.0, high_pct: 100.0 }
+    auto_volume_channel(canvas, 0, mut c)
+    assert c.low == 0.0 && c.high == 255.0
+    let texture = prepare_volume(canvas, [c])
+    assert texture.width == 3 && texture.height == 3 && texture.bounds == area
+    assert texture.pixels.len() == 27 && texture.pixels[0] == 255
+    assert canvas.planes[0].width == 20 && canvas.planes[0].pixels[0] == 60000
+    assert canvas.planes[0].pixels[9 * 20 + 17] == 255
+    for camera in [Camera {}, Camera { yaw: 75.0, pitch: -15.0, zoom: 1.6, mode: .Detail }] {
+        let projected = project_volume(texture, camera, 51, 35, false)
+        assert projected == render_volume(local, [c], camera, 51, 35, false)
+    }
+}
+
+test "a moving tile retains its position in a fixed scene even with a failed movie slice" {
+    let scene = PlaneBounds { x: 2, y: 1, width: 6, height: 1 }
+    for x in [2u64, 7u64] {
+        let pixels = Vec.filled<u16>(30, 60000)
+        pixels[10 + x] = 255
+        let stack = Volume { missing: [true, false], planes: [
+            Frame { width: 10, height: 3, channels: 1, pixels: Vec.filled(30, 0) },
+            Frame {
+                width: 10, height: 3, channels: 1, pixels, scene_bounds: scene,
+                bounds: PlaneBounds { x, y: 1, width: 1, height: 1 },
+            },
+        ] }
+        let hist = volume_histogram(stack, 0)
+        assert hist.min == 255.0 && hist.max == 255.0 && hist.bins[0] == 1
+        let texture = prepare_volume(stack, [Channel { high: 255.0 }])
+        assert texture.bounds == scene && texture.pixels.len() == 12
+        let offset = x - scene.x
+        assert texture.pixels[offset] == 0 && texture.pixels[6 + offset] == 255
+        assert stack.planes[1].pixels[10 + x] == 255 && stack.planes[1].pixels[0] == 60000
+        for mode in [RenderMode.Balanced, RenderMode.Volume, RenderMode.Detail] {
+            let camera = Camera { yaw: 0.0, pitch: 0.0, mode }
+            let image = project_volume(texture, camera, 6, 1, false)
+            assert image[offset * 4] > 0 && image[(5 - offset) * 4] == 0
+        }
+    }
+}
+
+test "signed stacks ignore zero canvas fill when acquired rectangles move across Z" {
+    let a = Frame {
+        width: 4, height: 1, channels: 1, floating: true,
+        original32: [0, 0xbf800000, 0, 0], bounds: PlaneBounds { x: 1, width: 1, height: 1 },
+    }
+    let b = Frame {
+        width: 4, height: 1, channels: 1, floating: true,
+        original32: [0, 0, 0xbf000000, 0], bounds: PlaneBounds { x: 2, width: 1, height: 1 },
+    }
+    let c = Channel { low: -1.0, high: 0.0 }
+    let image = render_frame(b, [c])
+    assert image == [0, 0, 0, 255, 0, 0, 0, 255, 128, 128, 128, 255, 0, 0, 0, 255]
+    let stack = Volume { planes: [a, b] }
+    let hist = volume_histogram(stack, 0)
+    assert hist.min == -1.0 && hist.max == -0.5 && hist.bins[0] == 1 && hist.bins[255] == 1
+    let texture = prepare_volume(stack, [c])
+    assert texture.bounds == PlaneBounds { x: 1, width: 2, height: 1 }
+    assert sample32(texture.original32[1], true).is_nan()
+    assert sample32(texture.original32[2], true).is_nan()
+    for mode in [RenderMode.Balanced, RenderMode.Detail] {
+        let image3d = project_volume(texture, Camera { yaw: 0.0, pitch: 0.0, mode }, 2, 1, false)
+        assert image3d == [0, 0, 0, 255, 128, 128, 128, 255]
+    }
+}

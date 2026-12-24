@@ -1,0 +1,239 @@
+namespace viewer
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, Reader, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
+        let opts = parse_launch(std.os.args()) catch {
+            ReadError { message } => {
+                std.sys.Stdio.eprintln("$message\n$USAGE")
+                return 2
+            }
+        }
+        if opts.help {
+            std.sys.Stdio.write_out("$USAGE\n") catch { std.sys.IoError { .. } => return 1 }
+            return 0
+        }
+        if opts.inspect { return inspect(opts) }
+        let state = State {}
+        defer { if state.doc.handle != 0 { close_document(state.doc) } }
+        if !opts.path.is_empty() {
+            let job = initial_request(opts, state.canvas_w, state.canvas_h)
+            let prepared = prepare_selection(move job) catch {
+                ReadError { message } => {
+                    std.sys.Stdio.eprintln(message)
+                    return 1
+                }
+            }
+            accept_selection(mut state, move prepared)
+        }
+        // lstat semantics also reject aliases and dangling symbolic links.
+        if !opts.screenshot.is_empty() && (std.sys.Fs.exists(opts.screenshot) ?? true) {
+            std.sys.Stdio.eprintln("Cannot create screenshot. Choose a new .png file in a writable directory.")
+            return 1
+        }
+        run_desktop(mut state, opts)
+    }
+}
+
+priv fn inspect(opts: Launch) -> u8 needs { Reader, std.sys.Stdio } {
+    try {
+        let doc = open_document(opts.path)?
+        defer close_document(doc)
+        let coords = if opts.coords.is_empty() { doc.info.first.clone() } else { opts.coords.clone() }
+        validate_coords(doc.info, coords)?
+        let frame = read_frame(doc, coords)?
+        let report = inspect_frame(doc, coords, frame)
+        std.sys.Stdio.write_out("$report\n")?
+        0
+    } catch {
+        ReadError { message } => { std.sys.Stdio.eprintln(message); 1 }
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Could not write inspection report."); 1 }
+    }
+}
+
+// Make the completed frame visible atomically. A destination created while
+// the GPU was working stays untouched, even if it is a link to the input.
+priv fn capture_window(sh: ui.Window, path: str) -> bool needs { ui.WindowHost, std.sys.Fs } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(path)
+    let flavor = std.path.host_flavor()
+    let parent = file_directory(path)
+    let directory = std.path.join_in(flavor, parent, ".nd2-capture-$pid-$nonce")
+    if (try std.sys.Fs.create_dir_mode(directory, 448)).is_err() { return false }
+    defer { let _ = try std.sys.Fs.remove_tree(directory) }
+    let staged = std.path.join_in(flavor, directory, "viewer.png")
+    if !sh.screenshot(staged) { return false }
+    let options = std.sys.CopyOptions { overwrite: .FailIfExists }
+    (try std.sys.Fs.copy_file_with(staged, path, options)).is_ok()
+}
+
+priv fn run_desktop(mut s: State, opts: Launch) -> u8
+    needs { ui.WindowHost, ui.desktop.Host, Reader, std.tasks.Tasks, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    // Headless disables WindowHost's implicit save-on-close to raw argv.
+    // Only capture_window publishes a screenshot, and only after success.
+    let mode: ui.SurfaceMode = if opts.screenshot.is_empty() {
+        // The unified macOS toolbar centers the traffic lights in our 52 pt header.
+        .Standard { unified_toolbar: std.os.target_os() == 1, min_w_pt: 920.0, min_h_pt: 620.0 }
+    } else { .Headless {} }
+    let sh = ui.Window.open(INITIAL_WIDTH, INITIAL_HEIGHT, "ND2 Viewer", .Dark, mode)
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("Could not open a GPU-backed Blood window.")
+        return 2
+    }
+    defer sh.close()
+    let scene = ui.Scene.open<Msg>(512, INITIAL_WIDTH, INITIAL_HEIGHT)
+    let requests = std.sync.Channel.new<LoadRequest>(1)
+    let ready = std.sync.Channel.new<Prepared>(1)
+    let encoder = MovieEncoder.empty()
+    let status = scope {
+        let loader = fork { read_loop(requests, ready) }
+        let result = run_window(mut sh, mut scene, mut s, opts, requests, ready, mut encoder)
+        requests.close()
+        std.tasks.Task.join_ok(move loader)
+        result
+    }
+    if s.tools.active {
+        tool_message(mut s, .Cancel)
+        let _ = tick_tools(mut s, mut encoder)
+    }
+    close_encoder(move encoder)
+    std.sync.Channel.release(move requests)
+    // If a second document finished opening during window close its token
+    // was never transferred to state. Retire it before releasing the queue.
+    if ready.try_recv() is .Ok(item) {
+        if !item.job.path.is_empty() && item.job.doc.handle != 0 { close_document(item.job.doc) }
+    }
+    std.sync.Channel.release(move ready)
+    status
+}
+
+priv fn pick_document(mut s: State) needs { ui.desktop.Host } {
+    s.open_picker = false
+    let opts = ui.desktop.OpenFileOptions {
+        title: .Some("Open microscopy image"), allowed_extensions: ["nd2", "czi"],
+    }
+    let selected = ui.desktop.open_files(opts) catch {
+        ui.desktop.Error.Unsupported => {
+            s.dialog = .Path
+            s.pick_path = ""
+            return
+        }
+        ui.desktop.Error.InvalidUrl { message } | ui.desktop.Error.InvalidInput { message } | ui.desktop.Error.Failed { message } => {
+            s.dialog = .Path
+            s.pick_path = s.path.clone()
+            s.error = message
+            return
+        }
+    }
+    if selected is .Some(paths) {
+        if !paths.is_empty() { request_open(mut s, paths[0]) }
+    }
+}
+
+priv fn upload_texture(mut sh: ui.Window, id: ui.ImageId,
+                       pixels: Vec<u8>, width: u64, height: u64) -> ui.ImageId needs { ui.WindowHost } {
+    if width > 16384 || height > 16384 {
+        let small = downsample_for_display(pixels, width, height)
+        return upload_rgba(mut sh, id, small.rgba, small.width, small.height)
+    }
+    upload_rgba(mut sh, id, pixels, width, height)
+}
+
+priv fn upload_rgba(mut sh: ui.Window, id: ui.ImageId,
+                    pixels: Vec<u8>, width: u64, height: u64) -> ui.ImageId needs { ui.WindowHost } {
+    if width == 0 || height == 0 || width > 16384 || height > 16384 || width * height * 4 != pixels.len() {
+        return ui.ImageId.none()
+    }
+    let target = ui.ExternalSlot { raw: 1 }
+    if (id.is_none() || id.is_external()) && sh.upload_external(target, pixels.view_of(), width, height, .Rgba8) {
+        return ui.ImageId.external(target)
+    }
+    let previous = if id.is_external() { ui.ImageId.none() } else { id }
+    sh.replace_image(previous, pixels.view_of(), width, height)
+}
+
+priv fn upload_images(mut sh: ui.Window, mut s: State) -> bool needs { ui.WindowHost } {
+    if !s.upload { return false }
+    s.image = upload_texture(mut sh, s.image, s.pixels, s.pixel_width, s.pixel_height)
+    if s.image.is_none() { s.error = "Unable to upload the image to the GPU." }
+    s.upload = false
+    true
+}
+
+fn accept_window_selection(mut scene: ui.Scene<Msg>, mut s: State, move result: Prepared) needs { Reader } {
+    // The system picker cancels pointer capture, but the native editor can
+    // survive a file change when the new document has the same field IDs.
+    if result.error.is_empty() && !result.job.path.is_empty() {
+        scene.input(mut s, .Focus { id: ui.Id.none() })
+    }
+    accept_selection(mut s, move result)
+    resume_selection(mut s)
+    scene.invalidate()
+}
+
+priv fn run_window(mut sh: ui.Window, mut scene: ui.Scene<Msg>, mut s: State, opts: Launch,
+                   requests: std.sync.Channel<LoadRequest>, ready: std.sync.Channel<Prepared>, mut encoder: MovieEncoder) -> u8
+    needs { ui.WindowHost, ui.desktop.Host, Reader, std.tasks.Tasks, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let events = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+    let headless = !opts.screenshot.is_empty()
+    let count = 0u64
+    loop {
+        let now = std.sys.Clock.now()
+        let size = scene.vp()
+        if size.w != s.window_w || size.h != s.window_h {
+            resize_viewer(mut s, size)
+            scene.invalidate()
+        }
+        if s.open_picker { pick_document(mut s); scene.invalidate() }
+        if ready.try_recv() is .Ok(result) { accept_window_selection(mut scene, mut s, move result) }
+        if s.path != s.last_path {
+            let _ = sh.set_title("${short_name(s.path)} — ND2 Viewer")
+            s.last_path = s.path.clone()
+        }
+        if s.playing && now >= s.next_frame && !s.busy {
+            advance_time(mut s, now)
+            scene.invalidate()
+        }
+        if s.request.is_some() {
+            let pending = move s.request
+            s.request = .None
+            if pending is .Some(job) {
+                if requests.try_send(move job).is_err() {
+                    s.busy = false
+                    s.error = "The image reader could not accept this request."
+                }
+            }
+            scene.invalidate()
+        }
+        if s.tools.active && tick_tools(mut s, mut encoder) { scene.invalidate() }
+        if s.is_3d && !s.tools.movie_active {
+            if s.interactive && s.render { s.refine_at = now + 125000000 }
+            if !s.render && s.refine_at > 0 && now >= s.refine_at && s.viewport.drag != .Orbit {
+                redraw_image(mut s)
+                s.refine_at = 0
+            }
+        }
+        render_selection(mut s)
+        if upload_images(mut sh, mut s) { scene.invalidate() }
+        if opts.frames > 0 { scene.invalidate() }
+        let kind = scene.step_host(s, mut sh)
+        let active = scene.wants_frame()
+        if !(kind is .Idle) || sh.has_pending_submit() || sh.needs_active_disarm(active) {
+            if headless { let _ = sh.present_offscreen(mut scene, kind, active) }
+            else { let _ = sh.present(mut scene, kind, active) }
+            count += 1
+        }
+        if opts.frames > 0 && count >= opts.frames {
+            if headless {
+                if !s.error.is_empty() { std.sys.Stdio.eprintln(s.error); return 1 }
+                if !capture_window(sh, opts.screenshot) { std.sys.Stdio.eprintln("Could not save the screenshot."); return 1 }
+            }
+            break
+        }
+        if headless { continue }
+        let wait: u64 = if tool_pending(s.tools) { 0 }
+            else if s.busy || s.playing || s.refine_at > 0 || active || opts.frames > 0 { 8 }
+            else { 120 }
+        let batch = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 32)
+        if !sh.poll_inputs(wait, mut batch, mut scene, mut s, ui.OutlineText {}) { break }
+    }
+    0
+}

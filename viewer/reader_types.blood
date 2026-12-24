@@ -1,0 +1,83 @@
+namespace viewer
+
+@derive(std.Json)
+pub struct Axis {
+    pub name: str = ""
+    pub size: u64 = 1
+    pub kind: str = "other"
+}
+
+@derive(std.Json)
+pub struct ChannelInfo {
+    pub name: str = ""
+    pub color: u32 = 0xffffff
+}
+
+// Pixel spacing is in micrometres. Zero means the axis is uncalibrated.
+@derive(std.Json)
+pub struct Info {
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub pyramid_scale: u64 = 1
+    pub bits: u64 = 0
+    pub encoding: str = "unsigned"
+    pub storage_bits: u64 = 0
+    pub sequences: u64 = 0
+    pub axes: Vec<Axis> = []
+    pub first: Vec<u64> = []
+    pub channels: Vec<ChannelInfo> = []
+    pub dx: f64 = 0.0
+    pub dy: f64 = 0.0
+    pub dz: f64 = 0.0
+    pub metadata: str = ""
+}
+
+pub struct Document {
+    pub handle: u64 = 0
+    pub info: Info = Info {}
+}
+
+// Bounding box of the acquired tiles on the shared, scaled canvas.
+// Either dimension zero means use the full frame.
+@repr(C)
+@derive(Copy, Eq, std.Json)
+pub struct PlaneBounds {
+    pub x: u64 = 0
+    pub y: u64 = 0
+    pub width: u64 = 0
+    pub height: u64 = 0
+}
+
+// Packed top-down, interleaved samples. Exactly one buffer is populated.
+// A 32-bit sample keeps its original word, never a per-plane rescaling.
+// Unacquired CZI float samples are quiet NaNs, including in raw exports.
+pub struct Frame {
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub channels: u64 = 0
+    pub pixels: Vec<u16> = []
+    pub original32: Vec<u32> = []
+    pub floating: bool = false
+    pub bounds: PlaneBounds = PlaneBounds {}
+    // Stable camera region across Z and time for this acquisition position.
+    pub scene_bounds: PlaneBounds = PlaneBounds {}
+}
+
+pub fn sample_count(frame: Frame) -> u64 {
+    if frame.original32.is_empty() { frame.pixels.len() } else { frame.original32.len() }
+}
+
+pub fn sample32(word: u32, floating: bool) -> f64 {
+    if floating { std.f32.from_bits(word).to_f64() } else { word.to_f64() }
+}
+
+// Preserve non-finite samples for inspection and export. Display and
+// arithmetic consumers decide how to exclude them.
+pub fn sample_value(frame: Frame, index: u64) -> f64 {
+    if frame.original32.is_empty() { return frame.pixels[index].to_f64() }
+    sample32(frame.original32[index], frame.floating)
+}
+
+pub struct ReadError {
+    pub message: str
+}

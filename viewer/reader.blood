@@ -1,0 +1,215 @@
+namespace viewer
+
+// Mirrors NvHeader in native/reader.h. Nikon's fields come from the SDK's
+// JSON attributes, while libCZI exposes a typed C++ metadata API.
+@repr(C)
+pub struct ReaderHeader {
+    sequences: u64 = 0
+    axes: u64 = 0
+    is_czi: u64 = 0
+    width: u64 = 0
+    height: u64 = 0
+    components: u64 = 0
+    bits: u64 = 0
+    floating: u64 = 0
+    dx: f64 = 0.0
+    dy: f64 = 0.0
+    dz: f64 = 0.0
+}
+
+pub shareable extern service Reader {
+    fn open(path: [u8], mut header: ReaderHeader) -> u64 = "nv_open"
+    fn close(handle: u64) = "nv_close"
+    fn axis(handle: u64, index: u64, mut size: u64, mut first: u64, mut name: [u8]) -> i64 = "nv_axis"
+    fn channel(handle: u64, index: u64, mut color: u32, mut name: [u8]) -> i64 = "nv_channel"
+    fn text(handle: u64, section: u32, coords: [u64], mut out: [u8]) -> i64 = "nv_text"
+    fn error(mut out: [u8]) -> u64 = "nv_error"
+    fn pyramid_scale(handle: u64) -> u64 = "nv_pyramid_scale"
+    fn bounds(handle: u64, coords: [u64], mut out: PlaneBounds) -> i32 = "nv_bounds"
+    fn scene_bounds(handle: u64, coords: [u64], mut out: PlaneBounds) -> i32 = "nv_scene_bounds"
+    fn read(handle: u64, coords: [u64], w: u64, h: u64, mut out: [u16]) -> i32 = "nv_read"
+    fn read32(handle: u64, coords: [u64], w: u64, h: u64, mut out: [u32]) -> i32 = "nv_read32"
+}
+
+priv const DOCUMENT_METADATA: u32 = 0
+priv const ATTRIBUTES: u32 = 1
+priv const EXPERIMENT: u32 = 2
+priv const TEXT_INFO: u32 = 3
+priv const FRAME_METADATA: u32 = 4
+
+priv fn reader_error() -> ReadError needs { Reader } {
+    let buf = Vec.zeroed_u8(1024)
+    let n = Reader.error(mut buf)
+    ReadError { message: std.text.from_utf8_lossy(buf.view_of()[0..n]) }
+}
+
+priv fn coordinate_error(info: Info, coords: Vec<u64>, error: ReadError) -> ReadError {
+    let fields: Vec<str> = []
+    for i in 0..std.num.min(info.axes.len(), coords.len()) {
+        fields.push("${info.axes[i].name}=${coords[i]}")
+    }
+    if fields.is_empty() { return error.clone() }
+    let selection = std.text.join(fields, ", ")
+    ReadError { message: "$selection: ${error.message}" }
+}
+
+priv fn reader_text(handle: u64, section: u32, coords: Vec<u64>) -> str
+    needs { Reader } fails { ReadError } {
+    let bytes = Vec.zeroed_u8(16384)
+    let n = Reader.text(handle, section, coords, mut bytes)
+    if n < 0 { fail reader_error() }
+    if n.to_u64() > bytes.len() {
+        bytes.resize_u8(n.to_u64(), 0)
+        let actual = Reader.text(handle, section, coords, mut bytes)
+        if actual < 0 { fail reader_error() }
+        if actual != n { fail ReadError { message: "Metadata length changed while reading." } }
+    }
+    std.text.from_utf8_lossy(bytes.view_of()[0..n.to_u64()])
+}
+
+priv fn reader_axis(raw: str, size: u64, i: u64) -> Axis {
+    match raw {
+        "ZStackLoop" => Axis { name: "Z", kind: "z", size }
+        "TimeLoop" => Axis { name: "Time", kind: "time", size }
+        "NETimeLoop" => Axis { name: "NE Time", kind: "time", size }
+        "XYPosLoop" => Axis { name: "XY", kind: "position", size }
+        "MultipointLoop" => Axis { name: "Point", kind: "position", size }
+        "SceneLoop" => Axis { name: "Scene", kind: "position", size }
+        "Unknown" | "" => Axis { name: "Loop ${i + 1}", size }
+        _ => Axis { name: raw.replace("Loop", ""), size }
+    }
+}
+
+priv fn reader_channel(index: u64) -> ChannelInfo {
+    let colors: Vec<u32> = [0xffffff, 0x00ff00, 0xff00ff, 0xffaa00, 0x00ffff, 0xff5050]
+    ChannelInfo { name: "Channel ${index + 1}", color: colors[index % colors.len()] }
+}
+
+priv fn czi_info(handle: u64, h: ReaderHeader, move metadata: str) -> Info
+    needs { Reader } fails { ReadError } {
+    let pyramid_scale = Reader.pyramid_scale(handle)
+    if pyramid_scale == 0 { fail reader_error() }
+    let channels: Vec<ChannelInfo> = []
+    for i in 0..h.components {
+        let channel = reader_channel(i)
+        let bytes = Vec.zeroed_u8(256)
+        let n = Reader.channel(handle, i, mut channel.color, mut bytes)
+        if n < 0 { fail reader_error() }
+        if n.to_u64() > bytes.len() {
+            bytes.resize_u8(n.to_u64(), 0)
+            if Reader.channel(handle, i, mut channel.color, mut bytes) != n { fail reader_error() }
+        }
+        if n > 0 { channel.name = std.text.from_utf8_lossy(bytes.view_of()[0..n.to_u64()]) }
+        channels.push(move channel)
+    }
+    Info {
+        width: h.width, height: h.height, bits: h.bits, pyramid_scale,
+        encoding: if h.floating == 1 { "float" } else { "unsigned" }, storage_bits: h.bits,
+        channels, dx: h.dx, dy: h.dy, dz: h.dz, metadata,
+    }
+}
+
+pub fn open_document(path: str) -> Document needs { Reader } fails { ReadError } {
+    let header = ReaderHeader {}
+    let handle = Reader.open(path, mut header)
+    if handle == 0 { fail reader_error() }
+    errdefer Reader.close(handle)
+    let metadata = reader_text(handle, DOCUMENT_METADATA, [])?
+    let info = if header.is_czi == 1 {
+        czi_info(handle, header, move metadata)?
+    } else {
+        nikon_info(NikonSections {
+            attrs: reader_text(handle, ATTRIBUTES, [])?,
+            experiment: reader_text(handle, EXPERIMENT, [])?,
+            text: reader_text(handle, TEXT_INFO, [])?,
+            metadata,
+        })?
+    }
+    info.sequences = header.sequences
+    for i in 0..header.axes {
+        let bytes = Vec.zeroed_u8(256)
+        let size = 0u64
+        let first = 0u64
+        let n = Reader.axis(handle, i, mut size, mut first, mut bytes)
+        if n < 0 { fail reader_error() }
+        if n.to_u64() > bytes.len() || size == 0 || first >= size {
+            fail ReadError { message: "Invalid acquisition axis." }
+        }
+        let name = std.text.from_utf8_lossy(bytes.view_of()[0..n.to_u64()])
+        info.axes.push(reader_axis(name, size, i))
+        info.first.push(first)
+    }
+    let _ = plane_length(info)?
+    Document { handle, info }
+}
+
+pub fn close_document(doc: Document) needs { Reader } {
+    Reader.close(doc.handle)
+}
+
+pub fn frame_metadata(doc: Document, coords: Vec<u64>) -> str
+    needs { Reader } fails { ReadError } {
+    reader_text(doc.handle, FRAME_METADATA, coords) catch {
+        ReadError { message } => fail coordinate_error(doc.info, coords, ReadError { message })
+    }
+}
+
+// Leave room for the SDK buffer and the RGBA texture while decoding an
+// exceptionally large plane. Check dimensions before multiplying them.
+priv fn plane_length(info: Info) -> u64 fails { ReadError } {
+    let channels = info.channels.len()
+    let limit = if info.storage_bits == 32 { 134217728u64 } else { 268435456u64 }
+    if info.height == 0 || info.width == 0 || channels == 0 ||
+        info.width > limit / info.height / channels {
+        fail ReadError { message: "Invalid dimensions or plane exceeds the 512 MiB sample budget." }
+    }
+    info.width * info.height * channels
+}
+
+// A 32-bit plane can contain floats, including NaNs, or unsigned integers.
+// Preserve the original bits through the FFI, including on raw TIFF export.
+pub fn read_original32(doc: Document, coords: Vec<u64>) -> Vec<u32>
+    needs { Reader } fails { ReadError } {
+    if doc.info.storage_bits != 32 { fail ReadError { message: "This plane has no 32-bit samples." } }
+    let words = Vec.filled<u32>(plane_length(doc.info)?, 0)
+    if Reader.read32(doc.handle, coords, doc.info.width, doc.info.height, mut words) != 0 {
+        fail coordinate_error(doc.info, coords, reader_error())
+    }
+    move words
+}
+
+// Independent of pixel decoding, so a movie can keep its camera stable
+// even when a missing or damaged section is replaced by a black frame.
+pub fn scene_bounds(doc: Document, coords: Vec<u64>) -> PlaneBounds needs { Reader } fails { ReadError } {
+    let area = PlaneBounds {}
+    if Reader.scene_bounds(doc.handle, coords, mut area) != 0 {
+        fail coordinate_error(doc.info, coords, reader_error())
+    }
+    if area.width == 0 || area.height == 0 {
+        return PlaneBounds { width: doc.info.width, height: doc.info.height }
+    }
+    area
+}
+
+pub fn read_frame(doc: Document, coords: Vec<u64>) -> Frame needs { Reader } fails { ReadError } {
+    let width = doc.info.width
+    let height = doc.info.height
+    let channels = doc.info.channels.len()
+    let bounds = PlaneBounds {}
+    if Reader.bounds(doc.handle, coords, mut bounds) != 0 {
+        fail coordinate_error(doc.info, coords, reader_error())
+    }
+    if bounds.width == 0 || bounds.height == 0 { bounds = PlaneBounds { width, height } }
+    let scene = scene_bounds(doc, coords)?
+    if doc.info.storage_bits == 32 {
+        let original32 = read_original32(doc, coords)?
+        return Frame {
+            width, height, channels, bounds, scene_bounds: scene, original32, floating: doc.info.encoding == "float",
+        }
+    }
+    let pixels = Vec.filled<u16>(plane_length(doc.info)?, 0)
+    if Reader.read(doc.handle, coords, width, height, mut pixels) != 0 {
+        fail coordinate_error(doc.info, coords, reader_error())
+    }
+    Frame { width, height, channels, bounds, scene_bounds: scene, pixels }
+}

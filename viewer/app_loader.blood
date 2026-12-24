@@ -1,0 +1,252 @@
+namespace viewer
+
+// Exactly one acquisition request may be in flight. A job carries a snapshot
+// of the display settings, never a pointer to the window or its live state.
+pub struct LoadRequest {
+    path: str = ""
+    doc: Document = Document {}
+    coords: Vec<u64> = []
+    channels: Vec<Channel> = []
+    volume_channels: Vec<Channel> = []
+    hidden: Vec<u64> = []
+    is_3d: bool = false
+    camera: Camera = Camera {}
+    // An initial window load learns whether to reserve space for playback
+    // only after reading the axes. Fixed-size offscreen jobs omit this.
+    workspace: Option<ui.Size> = .None
+    width: u64 = 0
+    height: u64 = 0
+}
+
+pub struct Prepared {
+    job: LoadRequest = LoadRequest {}
+    frame: Frame = Frame {}
+    metadata: str = ""
+    volume: Volume = Volume {}
+    texture: VolumeTexture = VolumeTexture {}
+    charts: Vec<Histogram> = []
+    volume_charts: Vec<Histogram> = []
+    rgba: Vec<u8> = []
+    error: str = ""
+}
+
+pub fn axis_index(info: Info, kind: str) -> u64 {
+    for i in 0..info.axes.len() {
+        if info.axes[i].kind == kind && info.axes[i].size > 1 { return i }
+    }
+    std.u64.MAX
+}
+
+pub fn validate_coords(info: Info, coords: Vec<u64>) fails { ReadError } {
+    if coords.len() != info.axes.len() {
+        fail ReadError { message: "Expected ${info.axes.len()} coordinates, received ${coords.len()}." }
+    }
+    for i in 0..coords.len() {
+        if coords[i] >= info.axes[i].size {
+            fail ReadError { message: "${info.axes[i].name}=${coords[i]} is outside the available range." }
+        }
+    }
+}
+
+pub fn projection_size(w: f32, h: f32, fast: bool) -> (u64, u64) {
+    let limit: f32 = if fast { 520.0 } else { 1600.0 }
+    let factor = (limit / (w.max(h)).max(1.0)).min(1.0)
+    ((factor * w).round().max(1.0).to_u64(), (factor * h).round().max(1.0).to_u64())
+}
+
+pub fn initial_request(opts: Launch, width: f32, height: f32) -> LoadRequest {
+    LoadRequest {
+        path: opts.path.clone(), coords: opts.coords.clone(), hidden: opts.hide.clone(), is_3d: opts.is_3d,
+        camera: Camera { mode: opts.mode }, workspace: .Some(ui.Size { w: width, h: height }),
+    }
+}
+
+pub fn navigation_request(s: State, move coords: Vec<u64>, volume: bool) -> LoadRequest {
+    let (width, height) = projection_size(s.canvas_w, s.canvas_h, false)
+    let info = s.doc.info
+    // The reader only needs the handle and geometry. Avoid cloning the
+    // potentially multi-megabyte file metadata on every playback tick.
+    let snapshot = Info {
+        width: info.width, height: info.height, bits: info.bits, storage_bits: info.storage_bits,
+        pyramid_scale: info.pyramid_scale,
+        encoding: info.encoding.clone(), axes: info.axes.clone(), channels: info.channels.clone(),
+        dx: info.dx, dy: info.dy, dz: info.dz,
+    }
+    LoadRequest {
+        doc: Document { handle: s.doc.handle, info: snapshot }, coords,
+        channels: s.channels.clone(), volume_channels: s.volume_channels.clone(),
+        is_3d: volume, camera: s.camera, width, height,
+    }
+}
+
+pub fn prepare_selection(move job: LoadRequest) -> Prepared needs { Reader, std.tasks.Tasks } fails { ReadError } {
+    let opening = !job.path.is_empty()
+    if opening { job.doc = open_document(job.path)? }
+    errdefer { if opening { close_document(job.doc) } }
+    if opening {
+        if job.workspace is .Some(area) {
+            let deck: f32 = if axis_index(job.doc.info, "time") == std.u64.MAX { 0.0 } else { TRANSPORT_HEIGHT }
+            let (w, h) = projection_size(area.w, area.h - deck, false)
+            job.width = w
+            job.height = h
+        }
+        if job.coords.is_empty() { job.coords = job.doc.info.first.clone() }
+        job.channels = default_channels(job.doc.info)
+        for index in job.hidden {
+            if index >= job.channels.len() {
+                fail ReadError { message: "Channel $index is outside the available range." }
+            }
+            job.channels[index].enabled = false
+        }
+        job.volume_channels = job.channels.clone()
+    }
+    validate_coords(job.doc.info, job.coords)?
+    if job.is_3d && axis_index(job.doc.info, "z") == std.u64.MAX {
+        fail ReadError { message: "A 3D view needs at least two Z slices." }
+    }
+    let frame = read_frame(job.doc, job.coords)?
+    let metadata = frame_metadata(job.doc, job.coords) catch {
+        ReadError { message } => "Frame metadata unavailable. $message"
+    }
+    auto_frame(frame, mut job.channels, false)
+    let charts: Vec<Histogram> = []
+    for c in 0..frame.channels { charts.push(histogram(frame, c)) }
+    if !job.is_3d {
+        let rgba = render_frame(frame, job.channels)
+        job.width = frame.width
+        job.height = frame.height
+        return Prepared { job, frame, metadata, charts, rgba }
+    }
+    let volume = load_volume(job.doc, job.coords)?
+    auto_volume(volume, mut job.volume_channels, false)
+    let volume_charts: Vec<Histogram> = []
+    for c in 0..frame.channels { volume_charts.push(volume_histogram(volume, c)) }
+    let texture = prepare_volume(volume, job.volume_channels)
+    let rgba = project_volume_parallel(texture, job.camera, job.width, job.height, false)
+    Prepared { job, frame, metadata, volume, texture, charts, volume_charts, rgba }
+}
+
+pub fn read_loop(requests: std.sync.Channel<LoadRequest>, ready: std.sync.Channel<Prepared>) needs { Reader, std.tasks.Tasks } {
+    loop {
+        let request = requests.recv() catch { std.sync.ChannelClosed {} => break }
+        let result = prepare_selection(move request) catch {
+            ReadError { message } => Prepared { error: message }
+        }
+        let _ = ready.send(move result)
+    }
+}
+
+// Scene bounds are stable across time and Z. Per-plane tile bounds can move
+// within that rectangle. Keep those movements visible at the user's zoom.
+// Also update the hidden plane while viewing a stack, for the return to 2D.
+priv fn follow_scene(mut s: State, previous: PlaneBounds) {
+    let area = s.frame.scene_bounds
+    if area == previous || previous.width == 0 || previous.height == 0 || area.width == 0 || area.height == 0 { return }
+    center_area(mut s, area)
+    let roi = s.roi
+    if roi.width > 0 && roi.height > 0 && (
+        roi.x.saturating_add(roi.width) <= area.x || roi.x >= area.x.saturating_add(area.width) ||
+        roi.y.saturating_add(roi.height) <= area.y || roi.y >= area.y.saturating_add(area.height)) {
+        s.roi = Roi {}
+        s.viewport.drawing = false
+        s.notice = "ROI cleared because it falls outside this scene."
+    }
+}
+
+pub fn accept_selection(mut s: State, move prepared: Prepared) needs { Reader } {
+    s.busy = false
+    let superseded = !s.requested_coords.is_empty() && !s.deferred_coords.is_empty() && s.deferred_coords != s.requested_coords
+    s.requested_coords = []
+    if !prepared.error.is_empty() {
+        // A missing plane is common in a sparse acquisition. Let the event
+        // loop resume the newer committed selection, never the failed one.
+        if superseded { return }
+        cancel_gesture(mut s)
+        s.pending_axis = std.u64.MAX
+        s.error = move prepared.error
+        s.playing = false
+        s.deferred_coords = []
+        s.edit_axis = std.u64.MAX
+        return
+    }
+    let job = move prepared.job
+    let opening = !job.path.is_empty()
+    let keep_volume = !opening && !job.is_3d && s.coords != job.coords && !s.volume.planes.is_empty() &&
+        same_stack(s.coords, job.coords, s.z_axis)
+    if opening {
+        if s.doc.handle != 0 { close_document(s.doc) }
+        s.doc = move job.doc
+        s.path = move job.path
+        s.z_axis = axis_index(s.doc.info, "z")
+        s.time_axis = axis_index(s.doc.info, "time")
+        s.viewport = Viewport {}
+        s.roi = Roi {}
+        s.step = 1
+        s.fps = 10
+        s.coordinate_focused = false
+        s.time_focused = false
+        s.edit_axis = std.u64.MAX
+        s.pending_axis = std.u64.MAX
+    }
+    s.coords = move job.coords
+    s.channels = move job.channels
+    s.volume_channels = move job.volume_channels
+    s.camera = job.camera
+    s.is_3d = job.is_3d
+    let previous = s.frame.scene_bounds
+    s.frame = move prepared.frame
+    s.notice = ""
+    if opening {
+        if job.workspace.is_some() { s.canvas_h = canvas_height(s) }
+        fit_image(mut s)
+    } else { follow_scene(mut s, previous) }
+    s.charts = move prepared.charts
+    if !keep_volume {
+        s.volume = move prepared.volume
+        s.volume_charts = move prepared.volume_charts
+        s.texture = move prepared.texture
+    }
+    s.metadata = move prepared.metadata
+    s.elapsed = if s.time_axis < s.coords.len() { elapsed_label(s.metadata) } else { "" }
+    s.viewport.probe = ""
+    s.render = false
+    s.interactive = false
+    s.refine_at = 0
+    // A resize may have occurred while the worker was loading the stack.
+    // Use the accepted texture but project at the latest aspect before
+    // presenting or exporting it, without re-reading any slices.
+    if s.is_3d {
+        let (width, height) = projection_size(s.canvas_w, s.canvas_h, false)
+        if width != job.width || height != job.height {
+            redraw_image(mut s)
+            return
+        }
+    }
+    present_pixels(mut s, move prepared.rgba, job.width, job.height)
+}
+
+pub fn same_stack(a: Vec<u64>, b: Vec<u64>, z: u64) -> bool {
+    if a.len() != b.len() || z >= a.len() { return false }
+    for i in 0..a.len() {
+        if i != z && a[i] != b[i] { return false }
+    }
+    true
+}
+
+pub fn render_selection(mut s: State) needs { std.tasks.Tasks } {
+    if !s.render || s.doc.handle == 0 || s.tools.movie_active { return }
+    s.render = false
+    if s.is_3d {
+        if s.texture.channels != s.volume_channels {
+            s.texture.channels = s.volume_channels.clone()
+        }
+        let (width, height) = projection_size(s.canvas_w, s.canvas_h, s.interactive)
+        let rgba = project_volume_parallel(s.texture, s.camera, width, height, s.interactive)
+        present_pixels(mut s, move rgba, width, height)
+    } else {
+        let rgba = render_frame(s.frame, s.channels)
+        let width = s.frame.width
+        let height = s.frame.height
+        present_pixels(mut s, move rgba, width, height)
+    }
+}

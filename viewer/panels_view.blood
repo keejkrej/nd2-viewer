@@ -1,0 +1,236 @@
+namespace viewer
+
+priv fn tool_field(mut v: ui.View<Msg>, key: str, field: ToolField, title: str, value: str, invalid: bool = false) {
+    v.col(key, ui.Box { gap: GAP_XS }) { mut v =>
+        label(mut v, "title", title, TYPE_NOTE, MUTED, true)
+        v.field("input", title, value, field_spec(mut v, .Fill, invalid)) { move text =>
+            .Tool(.Edit(field, move text))
+        }
+    }
+}
+
+priv fn summary_box(mut v: ui.View<Msg>) -> ui.Box {
+    ui.Box {
+        gap: GAP_S, align: .Center, pad: ui.Insets.all(GAP_M),
+        style: v.style(ui.Style { bg: .Some(rgb(WELL_BG)), radius: R_CONTROL }),
+    }
+}
+
+priv fn export_error(mut v: ui.View<Msg>, message: str) {
+    v.row("problem", summary_box(mut v)) { mut v =>
+        symbol(mut v, "symbol", "exclamationmark.triangle", "!", TYPE_SECTION, DANGER)
+        v.decorative()
+        let reason = shorten(message, 240).replace("\n", " ").replace("\r", " ")
+        v.text_box("reason", reason, .Fill, .Hug, type_style(mut v, TYPE_BODY, DANGER, false))
+        v.describe(0, message)
+    }
+}
+
+priv fn export_label(mut v: ui.View<Msg>, title: str) {
+    v.text_box("label", title, .Fixed(64.0), .Hug, type_style(mut v, TYPE_BODY, INK, true))
+}
+
+priv fn region_picker(s: State, mut v: ui.View<Msg>) {
+    let available = has_region(s)
+    v.row("area", ui.Box { gap: GAP_M, align: .Center }) { mut v =>
+        export_label(mut v, "Area")
+        v.row("region", segments(mut v)) { mut v =>
+            if available {
+                choice(mut v, "frame", "Full", .Tool(.Region(false)), !s.tools.crop)
+                choice(mut v, "crop", "ROI", .Tool(.Region(true)), s.tools.crop)
+            } else {
+                locked_choice(mut v, "frame", "Full")
+                inactive_choice(mut v, "crop", "ROI")
+            }
+        }
+        let hint = if s.is_3d { "ROI, TIFF and ZIP require a 2D view." }
+            else if available { "ROI size  ${s.roi.width} × ${s.roi.height} px" }
+            else { "Draw an ROI on the image to crop." }
+        label(mut v, "hint", hint, TYPE_NOTE, MUTED, false)
+    }
+}
+
+priv fn movie_size(bytes: f64) -> str {
+    if bytes <= 0.0 { return "" }
+    let size = (bytes / 1000.0).max(1.0)
+    let unit = "KB"
+    if size >= 1000.0 { size /= 1000.0; unit = "MB" }
+    if size >= 1000.0 { size /= 1000.0; unit = "GB" }
+    let text = "    ≈ "
+    std.text.push_f64_trimmed(mut text, size, 1)
+    "$text $unit"
+}
+
+priv fn export_summary(s: State, mut v: ui.View<Msg>, settings: MovieSettings) {
+    let (width, height) = export_size(s)
+    let count = s.doc.info.channels.len()
+    let tiffs = if count == 1 { "1 TIFF" } else { "$count TIFFs" }
+    let summary = match s.tools.page {
+        .Png => "1 rendered PNG"
+        .Tiff => tiffs.clone()
+        .Bundle => "1 PNG + $tiffs"
+        .Movie => {
+            let n = movie_count(settings)
+            let seconds = decimal(n.to_f64() / settings.fps)
+            let size = movie_size(s.tools.estimated_bytes_per_pixel * width.to_f64() * height.to_f64() * n.to_f64())
+            let frames = if n == 1 { "1 frame" } else { "$n frames" }
+            "$frames    $seconds s$size"
+        }
+    }
+    let movie = s.tools.page == .Movie
+    let w = if movie { width + width % 2 } else { width }
+    let h = if movie { height + height % 2 } else { height }
+    let size = if w != width || h != height { "$w × $h px (padded)" } else { "$w × $h px" }
+    v.row("summary", summary_box(mut v)) { mut v =>
+        label(mut v, "size", size, TYPE_BODY, MUTED, false)
+        v.space()
+        label(mut v, "files", summary, TYPE_BODY, INK, true)
+    }
+}
+
+priv fn export_config(s: State, mut v: ui.View<Msg>) -> bool {
+    let t = s.tools
+    let n = time_count(s)
+    let explanation = match t.page {
+        .Png => if s.is_3d { "Save the current 3D projection." } else { "Save this frame with the current colors and contrast." }
+        .Tiff => "Save one full-depth TIFF per channel, including hidden channels."
+        .Bundle => "Save one ZIP with a rendered PNG and a full-depth TIFF per channel."
+        .Movie => "Choose frames 0–${n.saturating_sub(1)}. The end frame is inclusive."
+    }
+    v.col("format", ui.Box { gap: GAP_S }) { mut v =>
+        v.row("selector", ui.Box { gap: GAP_M, align: .Center }) { mut v =>
+            export_label(mut v, "Format")
+            v.row("formats", segments(mut v)) { mut v =>
+                choice(mut v, "png", "PNG", .Tool(.Page(.Png)), t.page == .Png)
+                if !s.is_3d {
+                    choice(mut v, "tiff", "TIFF", .Tool(.Page(.Tiff)), t.page == .Tiff)
+                    choice(mut v, "bundle", "ZIP", .Tool(.Page(.Bundle)), t.page == .Bundle)
+                } else {
+                    inactive_choice(mut v, "tiff", "TIFF")
+                    inactive_choice(mut v, "bundle", "ZIP")
+                }
+                if n > 1 { choice(mut v, "movie", "MP4", .Tool(.Page(.Movie)), t.page == .Movie) }
+                else { inactive_choice(mut v, "movie", "MP4") }
+            }
+        }
+        let help = if n > 1 { explanation.clone() } else { "$explanation MP4 requires a time series." }
+        v.row("help", ui.Box { gap: GAP_M }) { mut v =>
+            v.spacer("indent", .Fixed(64.0), .Fixed(1.0))
+            v.text_box("description", help, .Fill, .Hug, type_style(mut v, TYPE_BODY, MUTED, false))
+        }
+    }
+    let input = if t.page == .Movie { movie_input(s) } else { MovieInput.Valid(MovieSettings {}) }
+    if t.page == .Movie {
+        let invalid: Option<ToolField> = match input {
+            .Valid(_) => .None
+            .Invalid(field, _) => .Some(field)
+        }
+        v.row("timing", ui.Box { gap: GAP_M }) { mut v =>
+            tool_field(mut v, "start", .Start, "Start frame", t.start, invalid == .Some(.Start))
+            tool_field(mut v, "end", .End, "End frame", t.end, invalid == .Some(.End))
+            tool_field(mut v, "step", .Step, "Step", t.step, invalid == .Some(.Step))
+            tool_field(mut v, "fps", .Fps, "FPS", t.fps, invalid == .Some(.Fps))
+        }
+    }
+    region_picker(s, mut v)
+    let info = s.doc.info
+    let reduced = info.pyramid_scale > 1
+    let raw_czi = (t.page == .Tiff || t.page == .Bundle) && std.text.eq_ignore_ascii_case(std.path.extension(s.path) ?? "", "czi")
+    if reduced || raw_czi {
+        let scale = if reduced { "${info.pyramid_scale}× downsampled" } else { "Full resolution" }
+        v.row("layer", ui.Box { gap: GAP_M, align: .Center }) { mut v =>
+            export_label(mut v, "CZI layer")
+            label(mut v, "scale", scale, TYPE_BODY, if reduced { WARNING } else { MUTED }, reduced)
+            if s.is_3d || t.crop {
+                label(mut v, "size", "${info.width} × ${info.height} px", TYPE_BODY, MUTED, false)
+            }
+        }
+    }
+    match input {
+        .Valid(settings) => { export_summary(s, mut v, settings); true }
+        .Invalid(_, message) => {
+            if t.error.is_empty() { export_error(mut v, message) }
+            false
+        }
+    }
+}
+
+priv fn export_panel(s: State, mut v: ui.View<Msg>) {
+    let t = s.tools
+    let setup = t.destination == .Setup
+    let confirm = t.destination == .Confirm
+    v.col("export-panel", ui.Box { w: .Fixed(552.0), gap: GAP_L, pad: ui.Insets.all(INSET), style: panel_style(mut v) }) { mut v =>
+        v.describe_dialog()
+        let title = if confirm { "Replace existing files?" } else if setup { "Export" } else { "Choose destination" }
+        v.row("heading", ui.Box { align: .Center, gap: GAP_S }) { mut v =>
+            if confirm {
+                symbol(mut v, "warning", "exclamationmark.triangle", "!", TYPE_TITLE, WARNING)
+                v.decorative()
+            }
+            label(mut v, "title", title, TYPE_TITLE, INK, true)
+            if setup {
+                v.space()
+                let full = short_name(s.path)
+                let file = document_title(mut v, full, 380.0, TYPE_BODY, false)
+                label(mut v, "source", file, TYPE_BODY, MUTED, false)
+                v.describe(0, full)
+            }
+        }
+        line(mut v, "rule")
+        let valid = true
+        if setup {
+            valid = export_config(s, mut v)
+        } else if confirm {
+            if t.page == .Movie {
+                v.text_box("warning", "A clean export removes the previous warning report.", .Fill, .Hug,
+                    type_style(mut v, TYPE_BODY, MUTED, false))
+            }
+            let files = v.style(ui.Style { bg: .Some(rgb(WELL_BG)), radius: R_CONTROL })
+            v.scroll("files", ui.Box {
+                h: .Fixed(16.0 + (t.conflicts.len().to_f32() * 24.0).min(144.0)),
+                gap: GAP_S, pad: ui.Insets.all(GAP_M), style: files,
+            }) { mut v =>
+                for i in 0..t.conflicts.len() {
+                    v.text_box("file-$i", short_name(t.conflicts[i]), .Fill, .Hug, type_style(mut v, TYPE_BODY, INK, false))
+                }
+            }
+        } else {
+            tool_field(mut v, "path", .Path, "File path", t.path, !t.error.is_empty())
+        }
+        if !t.error.is_empty() { export_error(mut v, t.error) }
+        v.row("footer", ui.Box { gap: GAP_S, justify: .End }) { mut v =>
+            if setup { action(mut v, "cancel", "Cancel", .Tool(.Cancel), false) }
+            else { action(mut v, "back", "Back", .Tool(.Back), false) }
+            if confirm { destructive_action(mut v, "replace", "Replace", .Tool(.Continue)) }
+            else if !valid { inactive_action(mut v, "continue", "Continue…") }
+            else { action(mut v, "continue", if setup { "Continue…" } else { "Export" }, .Tool(.Continue), true) }
+        }
+        if !confirm && valid { v.key(.Enter, ui.Mods {}, .Tool(.Continue)) }
+    }
+}
+
+priv fn movie_progress(t: Tools, mut v: ui.View<Msg>) {
+    let count = movie_count(t.movie)
+    let ratio = t.encoded.to_f32() / std.num.max(1u64, count).to_f32()
+    v.row("movie-progress", ui.Box {
+        w: .Fixed(456.0), align: .Center, gap: GAP_L, pad: ui.Insets.all(GAP_L), style: panel_style(mut v),
+    }) { mut v =>
+        v.describe_dialog()
+        v.col("status", ui.Box { gap: GAP_S }) { mut v =>
+            v.row("status", ui.Box { align: .Center }) { mut v =>
+                label(mut v, "title", "Exporting movie", TYPE_BODY, INK, true)
+                v.space()
+                label(mut v, "position", "${t.encoded} of $count frames", TYPE_NOTE, MUTED, false)
+            }
+            v.row("track", ui.Box { w: .Fixed(292.0), h: .Fixed(4.0), style: fill(mut v, TRACK) }) { mut v =>
+                v.rect("progress", ui.Box { w: .Fixed(292.0 * ratio), h: .Fill, style: fill(mut v, TRACK_FILL) })
+            }
+        }
+        action(mut v, "cancel", "Cancel", .Tool(.Cancel), false)
+    }
+}
+
+pub fn draw_tools(s: State, mut v: ui.View<Msg>) {
+    if s.tools.movie_active { movie_progress(s.tools, mut v) }
+    else { export_panel(s, mut v) }
+}

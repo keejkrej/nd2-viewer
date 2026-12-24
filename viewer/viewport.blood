@@ -1,0 +1,321 @@
+namespace viewer
+
+pub const MIN_ZOOM: f32 = 0.001
+pub const MAX_ZOOM: f32 = 256.0
+pub const MIN_3D_ZOOM: f64 = 0.1
+pub const MAX_3D_ZOOM: f64 = 20.0
+
+pub fn decimal(value: f64) -> str {
+    let text = ""
+    std.text.push_f64_trimmed(mut text, value, 3)
+    move text
+}
+
+pub fn fit_image(mut s: State) {
+    let area = acquired_area(s.frame)
+    let w = area.width.to_f32().max(1.0)
+    let h = area.height.to_f32().max(1.0)
+    let zoom = ((s.canvas_w - 2.0 * GAP_L) / w).min((s.canvas_h - 2.0 * GAP_L) / h)
+    s.viewport.zoom = zoom.clamp(MIN_ZOOM, MAX_ZOOM)
+    center_area(mut s, area)
+}
+
+pub fn center_area(mut s: State, area: PlaneBounds) {
+    s.viewport.probe = ""
+    let x = area.x.to_f32() + area.width.to_f32() / 2.0
+    let y = area.y.to_f32() + area.height.to_f32() / 2.0
+    s.viewport.dx = (s.frame.width.to_f32() / 2.0 - x) * s.viewport.zoom
+    s.viewport.dy = (s.frame.height.to_f32() / 2.0 - y) * s.viewport.zoom
+}
+
+pub fn fit_view(mut s: State) {
+    if s.is_3d {
+        s.camera = Camera { mode: s.camera.mode }
+        redraw_image(mut s)
+    } else { fit_image(mut s) }
+}
+
+pub fn actual_size(mut s: State) {
+    if s.is_3d { return }
+    s.viewport.zoom = 1.0
+    let area = acquired_area(s.frame)
+    center_area(mut s, area)
+}
+
+pub fn image_bounds(s: State) -> ui.Rect {
+    let w = s.frame.width.to_f32() * s.viewport.zoom
+    let h = s.frame.height.to_f32() * s.viewport.zoom
+    ui.Rect.new((s.canvas_w - w) / 2.0 + s.viewport.dx, (s.canvas_h - h) / 2.0 + s.viewport.dy, w, h)
+}
+
+priv fn clamp_offset(mut s: State) {
+    let x = ((s.frame.width.to_f32() * s.viewport.zoom + s.canvas_w) / 2.0 - 24.0).max(0.0)
+    let y = ((s.frame.height.to_f32() * s.viewport.zoom + s.canvas_h) / 2.0 - 24.0).max(0.0)
+    s.viewport.dx = s.viewport.dx.clamp(-x, x)
+    s.viewport.dy = s.viewport.dy.clamp(-y, y)
+}
+
+pub fn canvas_height(s: State) -> f32 {
+    (s.window_h - HEADER_HEIGHT - TOOLBAR_HEIGHT - STATUS_HEIGHT - transport_height(s)).max(1.0)
+}
+
+pub fn resize_viewer(mut s: State, size: ui.Size) {
+    s.viewport.probe = ""
+    s.pending_axis = std.u64.MAX
+    s.window_w = size.w
+    s.window_h = size.h
+    let panel = if s.inspector_visible { SIDEBAR_WIDTH } else { 0.0 }
+    s.canvas_w = (size.w - panel).max(1.0)
+    s.canvas_h = canvas_height(s)
+    if !s.is_3d { clamp_offset(mut s) }
+    else if !s.tools.movie_active {
+        s.render = true
+        s.interactive = true
+        s.refine_at = 0
+    }
+}
+
+pub fn zoom_at(mut s: State, factor: f32, x: f32, y: f32) {
+    if !(factor > 0.0 && factor.is_finite()) { return }
+    s.viewport.probe = ""
+    if s.is_3d {
+        s.camera.zoom = (s.camera.zoom * factor.to_f64()).clamp(MIN_3D_ZOOM, MAX_3D_ZOOM)
+        s.render = true
+        s.interactive = true
+        s.refine_at = 0
+        return
+    }
+    let before = s.viewport.zoom
+    let after = (before * factor).clamp(MIN_ZOOM, MAX_ZOOM)
+    let cx = x - s.canvas_w / 2.0
+    let cy = y - s.canvas_h / 2.0
+    s.viewport.dx = cx - (cx - s.viewport.dx) * after / before
+    s.viewport.dy = cy - (cy - s.viewport.dy) * after / before
+    s.viewport.zoom = after
+    clamp_offset(mut s)
+}
+
+priv fn update_probe(mut s: State, x: f32, y: f32) {
+    s.viewport.probe = ""
+    if s.is_3d { return }
+    let r = image_bounds(s)
+    if x < r.x || x >= r.x + r.w || y < r.y || y >= r.y + r.h { return }
+    let ix = ((x - r.x) / s.viewport.zoom).to_u64()
+    let iy = ((y - r.y) / s.viewport.zoom).to_u64()
+    if ix >= s.frame.width || iy >= s.frame.height { return }
+    let offset = (iy * s.frame.width + ix) * s.frame.channels
+    let text = "X $ix   Y $iy    "
+    for k in 0..std.num.min(s.frame.channels, 8u64) {
+        if k > 0 { text.push("   ") }
+        text.push("C${k + 1} ${intensity_label(sample_value(s.frame, offset + k))}")
+    }
+    s.viewport.probe = move text
+}
+
+priv fn update_roi(mut s: State, x: f32, y: f32) {
+    let r = image_bounds(s)
+    let z = s.viewport.zoom
+    let x0 = ((x.min(s.viewport.start_x) - r.x) / z).floor().clamp(0.0, s.frame.width.to_f32()).to_u64()
+    let x1 = ((x.max(s.viewport.start_x) - r.x) / z).ceil().clamp(0.0, s.frame.width.to_f32()).to_u64()
+    let y0 = ((y.min(s.viewport.start_y) - r.y) / z).floor().clamp(0.0, s.frame.height.to_f32()).to_u64()
+    let y1 = ((y.max(s.viewport.start_y) - r.y) / z).ceil().clamp(0.0, s.frame.height.to_f32()).to_u64()
+    if x1 > x0 && y1 > y0 {
+        s.roi = Roi { x: x0, y: y0, width: x1 - x0, height: y1 - y0 }
+    } else { s.roi = Roi {} }
+}
+
+// A load or modal can consume pointer-up. Never let later hover events
+// continue a gesture captured before that transition.
+pub fn cancel_gesture(mut s: State) {
+    if s.viewport.drag == .Orbit { redraw_image(mut s) }
+    if s.viewport.drag == .Select { s.viewport.drawing = false }
+    s.viewport.drag = .None
+    s.viewport.probe = ""
+}
+
+pub fn pointer(mut s: State, e: ui.InputEvent) {
+    let x = e.x
+    let y = e.y
+    match e.kind {
+        .Down { clicks, .. } => {
+            if clicks == 2 {
+                if s.is_3d || (s.viewport.zoom - 1.0).abs() < 0.001 { fit_view(mut s) }
+                else { actual_size(mut s) }
+                return
+            }
+            s.viewport.start_x = x
+            s.viewport.start_y = y
+            s.viewport.last_x = x
+            s.viewport.last_y = y
+            s.viewport.drag = if s.is_3d { .Orbit } else if s.viewport.drawing || e.mods.shift { .Select } else { .Pan }
+        }
+        .Move | .Up { .. } => {
+            let dx = x - s.viewport.last_x
+            let dy = y - s.viewport.last_y
+            match s.viewport.drag {
+                .Orbit => {
+                    s.camera.yaw += dx.to_f64() * 0.45
+                    s.camera.pitch = (s.camera.pitch + dy.to_f64() * 0.45).clamp(-89.9, 89.9)
+                    s.interactive = true
+                    s.render = true
+                }
+                .Pan => {
+                    s.viewport.dx += dx
+                    s.viewport.dy += dy
+                    clamp_offset(mut s)
+                }
+                .Select => update_roi(mut s, x, y)
+                .None => {}
+            }
+            s.viewport.last_x = x
+            s.viewport.last_y = y
+            if e.kind is .Up { .. } {
+                if s.viewport.drag == .Orbit { redraw_image(mut s) }
+                if s.viewport.drag == .Select { s.viewport.drawing = false }
+                s.viewport.drag = .None
+            }
+            update_probe(mut s, x, y)
+        }
+        .Wheel { dy, precise, .. } => {
+            let ratio: f32 = if precise { 0.0075 } else { 0.025 }
+            zoom_at(mut s, (-dy * ratio).clamp(-0.8, 0.8).exp(), x, y)
+            update_probe(mut s, x, y)
+        }
+        .Cancel | .Leave => cancel_gesture(mut s)
+        _ => {}
+    }
+}
+
+// Centering a generously sized child and anchoring the image inside it lets
+// the GPU clip the oversized texture. Panning does not ever read pixels back.
+priv fn display_image(s: State, mut v: ui.View<Msg>) {
+    if s.image.is_none() { return }
+    if s.is_3d {
+        v.image("volume", ui.Size { w: s.canvas_w, h: s.canvas_h }, s.image)
+        return
+    }
+    let bounds = image_bounds(s)
+    centered_image(mut v, s.image, bounds.w, bounds.h, s.viewport.dx, s.viewport.dy)
+}
+
+priv fn centered_image(mut v: ui.View<Msg>, image: ui.ImageId, w: f32, h: f32, dx: f32, dy: f32) {
+    v.col("center", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.col("pan", ui.Box {
+            w: .Fixed(w + 2.0 * dx.abs()), h: .Fixed(h + 2.0 * dy.abs()),
+            align: if dx > 0.0 { .End } else { .Start }, justify: if dy > 0.0 { .End } else { .Start },
+        }) { mut v =>
+            v.image("plane", ui.Size { w, h }, image)
+        }
+    }
+}
+
+priv fn scale_length(calibration: f64, zoom: f32) -> (f64, f32) {
+    if !(calibration > 0.0 && calibration.is_finite() && zoom > 0.0) { return (0.0, 0.0) }
+    let per_point = calibration / zoom.to_f64()
+    let target = 136.0 * per_point
+    let order = 1.0f64
+    if !(target > 1.0e-12 && target < 1.0e12) { return (0.0, 0.0) }
+    while order > target { order /= 10.0 }
+    while order * 10.0 <= target { order *= 10.0 }
+    let length = if target >= order * 5.0 { order * 5.0 } else if target >= order * 2.0 { order * 2.0 } else { order }
+    (length, (length / per_point).to_f32())
+}
+
+priv fn image_overlay(s: State, mut v: ui.View<Msg>) {
+    if s.is_3d { return }
+    let bounds = image_bounds(s)
+    let z = s.viewport.zoom
+    if s.roi.width > 0 && s.roi.height > 0 {
+        let rect = ui.Rect.new(bounds.x + s.roi.x.to_f32() * z, bounds.y + s.roi.y.to_f32() * z,
+            s.roi.width.to_f32() * z, s.roi.height.to_f32() * z)
+        // Outline both sides of the stroke so it remains visible on any
+        // scientific channel tint, including a white or light-blue plane.
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect.new(rect.x - 1.0, rect.y - 1.0, rect.w + 2.0, rect.h + 2.0),
+            fill: ui.Color.clear(), border_w: 3.5, border_color: rgba(OVERLAY_BG, OVERLAY_ALPHA),
+        })
+        let _ = v.paint_rect(ui.PaintRect {
+            at: rect, fill: rgba(ROI_STROKE, ROI_FILL_ALPHA), border_w: 1.5, border_color: rgb(ROI_STROKE),
+        })
+    }
+    let (length, points) = scale_length(s.doc.info.dx, z)
+    if length > 0.0 {
+        let text = if length < 1.0 { "${decimal(length * 1000.0)} nm" } else { "${decimal(length)} µm" }
+        let font = ui.Font.aligned(TYPE_NOTE, ui.FACE_MEDIUM, .Center)
+        let width = points.max(v.measure_text(text, font)).ceil() + 2.0 * GAP_M
+        let x = s.canvas_w - GAP_L - width
+        let y = s.canvas_h - GAP_L - 38.0
+        let start = x + (width - points) / 2.0
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect.new(x, y, width, 38.0), fill: rgba(OVERLAY_BG, SCALE_ALPHA), radius: R_CONTROL,
+        })
+        let _ = v.paint_text(text, ui.PaintText { at: ui.Rect.new(x, y + 5.0, width, 17.0), color: rgb(OVERLAY_INK), font })
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect.new(start, y + 26.0, points, 2.0), fill: rgb(OVERLAY_INK),
+        })
+        for edge in [start, start + points - 1.5] {
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(edge, y + 23.0, 1.5, 7.0), fill: rgb(OVERLAY_INK) })
+        }
+    }
+}
+
+pub fn draw_viewport(s: State, mut v: ui.View<Msg>) {
+    let style = v.style(ui.Style { bg: .Some(rgb(CANVAS)), clip_children: true })
+    v.stack("canvas", ui.Box { h: .Fill, style }) { mut v =>
+        display_image(s, mut v)
+        v.col("overlay", ui.Box { h: .Fill }) { mut v =>
+            image_overlay(s, mut v)
+        }
+    }
+    v.on_input { move event =>
+        match event.kind {
+            .Down { .. } | .Up { .. } | .Move | .Wheel { .. } | .Cancel | .Leave => .Send(.Pointer(move event))
+            _ => .Pass
+        }
+    }
+}
+
+// If space is limited, omit whole channels instead of truncating a value.
+priv fn probe_readout(value: str, room: f32) -> str {
+    let limit = (room / 7.5).max(0.0).to_u64()
+    if value.len() <= limit { return value.clone() }
+    let result = ""
+    for part in value.split("   ") {
+        if result.len() + part.len() + 7 > limit { result.push("  …"); break }
+        if !result.is_empty() { result.push("   ") }
+        result.push(part)
+    }
+    move result
+}
+
+pub fn status(s: State, mut v: ui.View<Msg>) {
+    let info = s.doc.info
+    v.row("status", ui.Box { h: .Fixed(STATUS_HEIGHT), pad: ui.Insets.xy(GAP_L, 0.0), align: .Center, gap: GAP_L, style: fill(mut v, STATUS_BG) }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, s.window_w, 1.0), fill: rgb(DIVIDER) })
+        let dimensions = "${info.width} × ${info.height} px"
+        let bits = if info.encoding == "float" { "${info.bits}-bit float" } else { "${info.bits}-bit" }
+        let tabular = ui.Font.sized(TYPE_NOTE, ui.FACE_TABULAR_MONO)
+        let room = s.window_w - 5.0 * GAP_L - v.measure_text(dimensions, tabular) - v.measure_text(bits, ui.Font.sized(TYPE_NOTE, ui.FACE_REGULAR))
+        mono(mut v, "dimensions", dimensions, TYPE_NOTE, MUTED)
+        label(mut v, "bits", bits, TYPE_NOTE, MUTED, false)
+        if info.pyramid_scale > 1 {
+            let scale = "${info.pyramid_scale}× downsampled"
+            room -= GAP_L + v.measure_text(scale, ui.Font.sized(TYPE_NOTE, ui.FACE_SEMIBOLD))
+            label(mut v, "scale", scale, TYPE_NOTE, WARNING, true)
+        }
+        if !s.is_3d && s.roi.width > 0 {
+            let roi_size = "ROI  ${s.roi.width} × ${s.roi.height} px"
+            room -= GAP_L + v.measure_text(roi_size, tabular)
+            mono(mut v, "region", roi_size, TYPE_NOTE, ACCENT)
+        }
+        v.space()
+        if s.busy && !s.playing { label(mut v, "loading", "Loading…", TYPE_NOTE, MUTED, false) }
+        else if !s.viewport.probe.is_empty() { mono(mut v, "probe", probe_readout(s.viewport.probe, room), TYPE_NOTE, INK) }
+        else if !s.notice.is_empty() {
+            let notice = fit_title(mut v, s.notice, room.max(1.0), TYPE_NOTE, false)
+            label(mut v, "notice", notice, TYPE_NOTE, ACCENT, false)
+        }
+        else if s.is_3d { label(mut v, "hint", "Drag to orbit     Scroll to zoom", TYPE_NOTE, MUTED, false) }
+        else { label(mut v, "hint", "Drag to pan     Scroll to zoom     Shift-drag to select", TYPE_NOTE, MUTED, false) }
+    }
+}

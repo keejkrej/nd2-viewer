@@ -1,0 +1,138 @@
+namespace viewer
+
+// Keep the linear pipe in the host loop. No process handle is ever cloned into UI state.
+pub struct MovieEncoder {
+    priv pipes: Vec<std.sys.PipeChild>
+    priv batch: ExportBatch = ExportBatch {}
+    priv width: u64 = 0
+    priv height: u64 = 0
+    priv roi: Roi = Roi {}
+    priv remaining: u64 = 0
+}
+
+pub fn MovieEncoder.empty() -> MovieEncoder {
+    MovieEncoder { pipes: Vec.new_linear<std.sys.PipeChild>() }
+}
+
+pub fn close_encoder(move encoder: MovieEncoder) needs { std.sys.Process, std.sys.Fs } {
+    let MovieEncoder { pipes, batch, .. } = move encoder
+    for child in move pipes { std.sys.PipeChild.abort(move child) }
+    discard_export(batch)
+}
+
+pub fn abort_movie(mut encoder: MovieEncoder) needs { std.sys.Process, std.sys.Fs } {
+    let previous = std.mem.replace(mut encoder, MovieEncoder.empty())
+    close_encoder(move previous)
+}
+
+pub fn movie_count(settings: MovieSettings) -> u64 {
+    if settings.step == 0 || settings.end < settings.start { return 0 }
+    ((settings.end - settings.start) / settings.step).saturating_add(1)
+}
+
+priv fn ffmpeg_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("FFMPEG") is .Some(path) { return path.clone() }
+    // Finder-launched bundles often lack Homebrew's bin directory in PATH.
+    for path in ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"] {
+        if std.sys.Fs.exists(path) ?? false { return path.clone() }
+    }
+    "ffmpeg"
+}
+
+pub fn start_movie(mut encoder: MovieEncoder, path: str, settings: MovieSettings,
+                   width: u64, height: u64)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { ProcessingError } {
+    if !encoder.pipes.is_empty() {
+        fail ProcessingError { message: "A movie is already being exported." }
+    }
+    let count = movie_count(settings)
+    if count == 0 || !settings.fps.is_finite() || settings.fps <= 0.0 || settings.fps > 1000.0 {
+        fail ProcessingError { message: "Choose a valid start, end, positive step and frame rate." }
+    }
+    let r = bounded_roi(width, height, settings.roi)?
+    if !std.text.eq_ignore_ascii_case(std.path.extension(path) ?? "", "mp4") || r.width > 16384 || r.height > 16384 {
+        fail ProcessingError { message: "Select an .mp4 path and an image at most 16384 pixels on each side." }
+    }
+
+    let report = std.path.with_extension(path, "warnings.txt") ?? "${path}.warnings.txt"
+    let batch = begin_export([path.clone(), report])?
+    errdefer discard_export(batch)
+    let staged = batch.files[0].staged
+    let cmd = std.sys.command(ffmpeg_path())
+    cmd.args = [
+        "-nostdin", "-hide_banner", "-loglevel", "error", "-n",
+        "-f", "rawvideo", "-pixel_format", "rgba", "-video_size", "${r.width}x${r.height}",
+        "-framerate", "${settings.fps}", "-i", "pipe:0", "-an",
+        "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-pix_fmt", "yuv420p",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-movflags", "+faststart",
+        "-f", "mp4", "file:$staged"
+    ]
+    let child = std.sys.spawn_stdin(cmd) catch {
+        std.sys.IoError { kind, .. } => fail ProcessingError {
+            message: "Could not start FFmpeg. Install it or set FFMPEG to its executable. ${kind.message()}"
+        }
+    }
+    encoder.pipes.push_linear(move child)
+    encoder.batch = move batch
+    encoder.width = width
+    encoder.height = height
+    encoder.roi = r
+    encoder.remaining = count
+}
+
+pub fn push_movie(mut encoder: MovieEncoder, rgba: Vec<u8>)
+    needs { std.sys.Process } fails { ProcessingError } {
+    if encoder.pipes.is_empty() || encoder.remaining == 0 {
+        fail ProcessingError { message: "Movie export has no remaining frames." }
+    }
+    validate_pixels(encoder.width, encoder.height, 4, rgba.len())?
+    // A broken encoder must return an error, never terminate the whole application.
+    let guard = std.sys.ignore_sigpipe_scoped() catch {
+        std.os.Errno { .. } => fail ProcessingError { message: "Could not protect movie pipe." }
+    }
+    defer std.sys.SigpipeGuard.restore(move guard)
+    try {
+        if encoder.roi.width == encoder.width && encoder.roi.height == encoder.height {
+            encoder.pipes[0].write_all(rgba.view_of())?
+        } else {
+            let cropped = crop_rgba(rgba, encoder.width, encoder.height, encoder.roi)?
+            encoder.pipes[0].write_all(cropped.view_of())?
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => fail ProcessingError { message: "FFmpeg did not accept the frame. ${kind.message()}" }
+        _ => ?
+    }
+    encoder.remaining -= 1
+}
+
+// The empty return value means no substitutions were made. Otherwise return the report path.
+pub fn finish_movie(mut encoder: MovieEncoder, warnings: Vec<str>) -> str
+    needs { std.sys.Process, std.sys.Fs } fails { ProcessingError } {
+    defer abort_movie(mut encoder)
+    if encoder.remaining != 0 {
+        fail ProcessingError { message: "The movie is incomplete." }
+    }
+    let child = encoder.pipes.pop_linear() catch {
+        NotFound {} => fail ProcessingError { message: "No movie is being exported." }
+    }
+    let result = std.sys.PipeChild.close(move child) catch {
+        std.sys.IoError { kind, .. } => fail ProcessingError { message: "Cannot finish movie. ${kind.message()}" }
+    }
+    if !(result.status is .Code { code: 0 }) {
+        fail ProcessingError { message: "FFmpeg failed. ${result.stderr.trim()}" }
+    }
+    let report = if warnings.is_empty() {
+        // A previous sidecar was included in the overwrite confirmation.
+        // Retire it only as part of a successful movie replacement.
+        encoder.batch.files[1].retire = true
+        ""
+    } else {
+        let path = encoder.batch.files[0].path
+        let detail = std.text.join(warnings, "\n- ")
+        let text = "nd2-viewer movie export warning report\nOutput: $path\nPolicy: SubstituteBlack\nUnderlying read substitutions: ${warnings.len()}\n\n- $detail\n"
+        write_image(encoder.batch.files[1].staged, text)?
+        encoder.batch.files[1].path.clone()
+    }
+    publish_export(mut encoder.batch)?
+    move report
+}

@@ -1,0 +1,93 @@
+namespace viewer
+
+pub const TRANSPORT_HEIGHT: f32 = 52.0
+priv const PLAY_WIDTH: f32 = 3.0 * H_CONTROL
+priv const RATE_WIDTH: f32 = 62.0
+priv const CLOCK_WIDTH: f32 = 124.0
+
+pub fn has_transport(s: State) -> bool { time_count(s) > 1 }
+
+pub fn transport_height(s: State) -> f32 {
+    if has_transport(s) { TRANSPORT_HEIGHT } else { 0.0 }
+}
+
+priv fn player(s: State, mut v: ui.View<Msg>, n: u64, last: u64) {
+    let t = s.time_axis
+    v.row("player", ui.Box { w: .Fixed(PLAY_WIDTH), align: .Center }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect.new(H_CONTROL, 0.0, H_CONTROL, H_CONTROL), fill: rgb(SURFACE),
+            radius: R_CONTROL, border_w: 1.0, border_color: rgb(OUTLINE),
+        })
+        icon_action(mut v, "prev", ActionIcon { name: "backward.end.fill", fallback: "|◀" },
+                    .Navigate(t, false), INK, n > 0)
+        let icon = if s.playing { ActionIcon { name: "pause.fill", fallback: "Ⅱ" } }
+            else { ActionIcon { name: "play.fill", fallback: "▶" } }
+        icon_action(mut v, "play", icon, .Play, if s.playing { ACCENT } else { INK }, true, s.playing)
+        icon_action(mut v, "next", ActionIcon { name: "forward.end.fill", fallback: "▶|" },
+                    .Navigate(t, true), INK, n < last)
+    }
+}
+
+priv fn stepper(s: State, mut v: ui.View<Msg>, last: u64, width: f32) {
+    v.row("step", ui.Box { w: .Fixed(width), align: .Center }) { mut v =>
+        label(mut v, "name", "Step", TYPE_NOTE, MUTED, false)
+        v.space()
+        icon_action(mut v, "less", ActionIcon { name: "minus", fallback: "−" }, .Step(false), INK, s.step > 1, false, true)
+        v.row("amount", ui.Box { w: .Fixed(width - 34.0 - 2.0 * H_SEGMENT), justify: .Center }) { mut v =>
+            mono(mut v, "value", "${s.step}", TYPE_NOTE, INK)
+        }
+        icon_action(mut v, "more", ActionIcon { name: "plus", fallback: "+" }, .Step(true), INK, s.step < last, false, true)
+    }
+}
+
+pub fn transport(s: State, mut v: ui.View<Msg>) {
+    let t = s.time_axis
+    let n = shown_coordinate(s, t)
+    let last = time_count(s) - 1
+    let compact = s.canvas_w < 872.0
+    let gap = if compact { GAP_S } else { GAP_M }
+    let pad = if compact { GAP_M } else { GAP_L }
+    // Keep hit geometry fixed during playback, including when the frame
+    // number changes digit count. Narrow stages stack time under the rail.
+    let digits = "$last".len().to_f32()
+    let field = (20.0 + 8.0 * digits).clamp(42.0, if compact { 58.0 } else { 76.0 })
+    let maximum = (20.0 + 8.0 * digits).min(if compact { 60.0 } else { 80.0 })
+    let step = 2.0 * H_SEGMENT + 38.0 + 8.0 * digits.clamp(2.0, if compact { 4.0 } else { 7.0 })
+    let name = s.doc.info.axes[t].name
+    let brief = compact && digits > 3.0
+    let caption: f32 = if brief { 14.0 } else if name == "NE Time" { 56.0 } else { 34.0 }
+    let clock = if compact { 0.0 } else { CLOCK_WIDTH + gap }
+    let fixed = 2.0 * pad + 6.0 * gap + PLAY_WIDTH + caption + field + maximum + clock + RATE_WIDTH + step
+    let rail = (s.canvas_w - fixed).max(THUMB)
+    // Metadata belongs to the accepted image. A pending seek or a frame
+    // without a timestamp must never reflow a rail under the pointer.
+    let timed = n == s.coords[t] && !s.elapsed.is_empty()
+    let elapsed = if !timed { "—" }
+        else if s.elapsed.len() > 17 { shorten(s.elapsed, 16) } else { s.elapsed.clone() }
+    v.row("transport", ui.Box {
+        h: .Fixed(TRANSPORT_HEIGHT), align: .Center, gap, pad: ui.Insets.xy(pad, 0.0), style: fill(mut v, TOOLBAR_BG),
+    }) { mut v =>
+        player(s, mut v, n, last)
+        v.row("axis", ui.Box { w: .Fixed(caption), align: .Center, justify: .End }) { mut v =>
+            let title = if brief { "T" } else { fit_title(mut v, name, caption, TYPE_BODY, true) }
+            label(mut v, "name", title, TYPE_BODY, INK, true)
+        }
+        coordinate_field(s, mut v, t, name, field)
+        v.row("maximum", ui.Box { w: .Fixed(maximum), align: .Center }) { mut v =>
+            mono(mut v, "value", shorten("/ $last", if compact { 8 } else { 10 }), TYPE_NOTE, MUTED)
+        }
+        v.col("timeline", ui.Box { w: .Fixed(rail), align: .Center }) { mut v =>
+            axis_track(mut v, t, n, last, rail)
+            if compact { mono(mut v, "elapsed", elapsed, TYPE_NOTE, MUTED) }
+        }
+        if clock > 0.0 {
+            v.row("clock", ui.Box { w: .Fixed(CLOCK_WIDTH), align: .Center, justify: .Center }) { mut v =>
+                mono(mut v, "elapsed", elapsed, TYPE_NOTE, if timed { INK } else { DIM })
+            }
+        }
+        v.row("rate", ui.Box { w: .Fixed(RATE_WIDTH), align: .Center, justify: .Center }) { mut v =>
+            small_action(mut v, "speed", "${s.fps} fps", .Speed)
+        }
+        stepper(s, mut v, last, step)
+    }
+}

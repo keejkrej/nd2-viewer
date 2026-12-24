@@ -1,0 +1,182 @@
+namespace viewer
+
+pub const INITIAL_WIDTH: f32 = 1280.0
+pub const INITIAL_HEIGHT: f32 = 824.0
+pub const SIDEBAR_WIDTH: f32 = 312.0
+pub const HEADER_HEIGHT: f32 = 52.0
+pub const TOOLBAR_HEIGHT: f32 = 44.0
+pub const STATUS_HEIGHT: f32 = 28.0
+priv const INITIAL_CANVAS_W: f32 = INITIAL_WIDTH - SIDEBAR_WIDTH
+priv const INITIAL_CANVAS_H: f32 = INITIAL_HEIGHT - HEADER_HEIGHT - TOOLBAR_HEIGHT - STATUS_HEIGHT
+
+@derive(Copy, Eq)
+pub enum Dialog { Closed, Path, Info, Tune }
+
+@derive(Copy, Eq)
+pub enum DragMode { None, Pan, Select, Orbit }
+
+@derive(Copy, Eq)
+pub enum TuneField { Low, High, LowPct, HighPct, Gain, Color }
+
+@derive(Copy, Eq)
+pub enum WindowEdit { Unchanged, Manual, Percentiles }
+
+pub struct Viewport {
+    zoom: f32 = 1.0
+    dx: f32 = 0.0
+    dy: f32 = 0.0
+    drag: DragMode = .None
+    drawing: bool = false
+    start_x: f32 = 0.0
+    start_y: f32 = 0.0
+    last_x: f32 = 0.0
+    last_y: f32 = 0.0
+    probe: str = ""
+}
+
+pub struct Tuning {
+    index: u64 = 0
+    before: Channel = Channel {}
+    chart: Histogram = Histogram {}
+    low_pct: str = ""
+    high_pct: str = ""
+    low: str = ""
+    high: str = ""
+    color: str = ""
+    gain: str = ""
+    problem: str = ""
+    selected_high: bool = false
+    marker_low: f64 = 0.0
+    marker_high: f64 = 0.0
+    pending_window: WindowEdit = .Unchanged
+    edited_low: bool = false
+    edited_high: bool = false
+}
+
+pub struct State {
+    pub doc: Document = Document {}
+    pub path: str = ""
+    pub frame: Frame = Frame {}
+    pub coords: Vec<u64> = []
+    pub channels: Vec<Channel> = []
+    charts: Vec<Histogram> = []
+    pub volume: Volume = Volume {}
+    texture: VolumeTexture = VolumeTexture {}
+    pub volume_channels: Vec<Channel> = []
+    volume_charts: Vec<Histogram> = []
+    pub camera: Camera = Camera {}
+    pub is_3d: bool = false
+    pub roi: Roi = Roi {}
+    pub pixels: Vec<u8> = []
+    pub pixel_width: u64 = 0
+    pub pixel_height: u64 = 0
+    pub playing: bool = false
+    busy: bool = false
+    pub notice: str = ""
+    pub error: str = ""
+    pub tools: Tools = Tools {}
+    pub inspector_visible: bool = true
+    pub window_w: f32 = INITIAL_WIDTH
+    pub window_h: f32 = INITIAL_HEIGHT
+    pub canvas_w: f32 = INITIAL_CANVAS_W
+    pub canvas_h: f32 = INITIAL_CANVAS_H
+    image: ui.ImageId = ui.ImageId.none()
+    upload: bool = false
+    render: bool = false
+    interactive: bool = false
+    refine_at: u64 = 0
+    viewport: Viewport = Viewport {}
+    dialog: Dialog = .Closed
+    tuning: Tuning = Tuning {}
+    pick_path: str = ""
+    metadata: str = ""
+    frame_info: bool = false
+    info_lines: Vec<str> = []
+    info_search: str = ""
+    info_page: u64 = 0
+    info_rows: Vec<u64> = []
+    info_fragments: Vec<InfoFragment> = []
+    step: u64 = 1
+    fps: u64 = 10
+    next_frame: u64 = 0
+    time_axis: u64 = std.u64.MAX
+    z_axis: u64 = std.u64.MAX
+    pending_axis: u64 = std.u64.MAX
+    pending_coord: u64 = 0
+    coordinate_focused: bool = false
+    time_focused: bool = false
+    edit_axis: u64 = std.u64.MAX
+    edit_value: str = ""
+    request: Option<LoadRequest> = .None
+    requested_coords: Vec<u64> = []
+    deferred_coords: Vec<u64> = []
+    open_picker: bool = false
+    last_path: str = ""
+    elapsed: str = ""
+}
+
+pub enum Msg {
+    Open
+    Inspector
+    Reload
+    Path(str)
+    ConfirmPath
+    FileInfo
+    InfoTab(bool)
+    InfoSearch(str)
+    InfoPage(bool)
+    Dismiss
+    Escape
+    Fit
+    Actual
+    Zoom(f32)
+    ToggleRoi
+    ClearRoi
+    View3D(bool)
+    Projection(RenderMode)
+    Pointer(ui.InputEvent)
+    Navigate(u64, bool)
+    CoordinateFocus(bool)
+    TimeFocus(bool)
+    Coordinate(u64, str)
+    Slide(u64, ui.DragEvent)
+    Play
+    Speed
+    Step(bool)
+    ShowChannel(u64)
+    AutoChannel(u64)
+    LiveChannel(u64)
+    AutoAll
+    LiveAll
+    Tint(u64)
+    SetTint(u32)
+    Tune(u64)
+    TuneField(TuneField, str)
+    ThresholdDrag(ui.DragEvent)
+    ApplyTune
+    Tool(ToolMsg)
+}
+
+pub fn present_pixels(mut s: State, move rgba: Vec<u8>, width: u64, height: u64) {
+    s.pixels = move rgba
+    s.pixel_width = width
+    s.pixel_height = height
+    s.upload = true
+}
+
+pub fn redraw_image(mut s: State) {
+    s.render = true
+    s.interactive = false
+}
+
+pub fn short_name(path: str) -> str {
+    let parts = path.replace("\\", "/").split("/")
+    if parts.len() == 0 { return "" }
+    parts[parts.len() - 1].clone()
+}
+
+pub fn shorten(value: str, max_bytes: u64) -> str {
+    if value.len() <= max_bytes { return value.clone() }
+    let end = value.floor_char_boundary(max_bytes)
+    "${value[0..end]}…"
+}

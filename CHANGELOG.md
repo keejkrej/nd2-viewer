@@ -2,6 +2,10 @@
 
 All notable changes to `nd2-viewer` are documented in this file.
 
+## [Unreleased]
+
+- Blood is now the only desktop viewer. The standalone metadata query tool remains available as an optional native build target.
+
 ## [0.1.8] - 2026-05-09
 
 ### Added

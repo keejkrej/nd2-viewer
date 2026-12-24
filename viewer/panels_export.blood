@@ -1,0 +1,276 @@
+namespace viewer
+
+// The original estimate uses 75% of a quality-90 JPEG per movie frame.
+// Sample a grid of at most sixteen 64 px tiles to keep this bounded even
+// for large mosaics. A still sample cannot predict inter-frame compression.
+fn movie_compression(s: State) -> f64 {
+    let r = bounded_roi(s.pixel_width, s.pixel_height, tool_region(s)) catch {
+        ProcessingError { .. } => return 0.0
+    }
+    if s.pixels.len() != s.pixel_width * s.pixel_height * 4 { return 0.0 }
+    let w = std.num.min(r.width, 256u64)
+    let h = std.num.min(r.height, 256u64)
+    let bytes = std.bytes.Bytes.with_capacity(w * h * 4)
+    for y in 0..h {
+        let row = r.y + y + (r.height - h) * (y / 64) / 3
+        let x = 0u64
+        while x < w {
+            let col = r.x + x + (r.width - w) * (x / 64) / 3
+            let n = std.num.min(w - x, 64u64)
+            let start = (row * s.pixel_width + col) * 4
+            bytes.push_bytes(s.pixels.view_of()[start..(start + n * 4)])
+            x += n
+        }
+    }
+    let pixels = std.bytes.Bytes.into_vec(move bytes)
+    let sample = image.Image { w: w.to_u32(), h: h.to_u32(), pixels }
+    let compressed = image.jpeg_encode_420(sample, 90) catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => return 0.0
+    }
+    0.75 * compressed.len().to_f64() / (w * h).to_f64()
+}
+
+// Live field feedback and the save operation must accept the same values.
+enum MovieInput {
+    Valid(MovieSettings)
+    Invalid(ToolField, str)
+}
+
+fn movie_input(s: State) -> MovieInput {
+    let count = time_count(s)
+    if count < 2 { return .Invalid(.Start, "Movies require a time series.") }
+    let start = std.num.parse_u64(s.tools.start.trim()) ?? std.u64.MAX
+    let end = std.num.parse_u64(s.tools.end.trim()) ?? std.u64.MAX
+    let step = std.num.parse_u64(s.tools.step.trim()) ?? 0
+    let fps = std.num.parse_f64(s.tools.fps.trim()) ?? 0.0
+    if start >= count || end >= count {
+        return .Invalid(if start >= count { .Start } else { .End }, "Choose frames from 0 to ${count - 1}.")
+    }
+    if end < start { return .Invalid(.End, "End frame must come after or equal start frame.") }
+    if step < 1 || step > count { return .Invalid(.Step, "Choose a step from 1 to $count.") }
+    if !fps.is_finite() || fps < 0.1 || fps > 240.0 {
+        return .Invalid(.Fps, "Choose a frame rate from 0.1 to 240 fps.")
+    }
+    .Valid(MovieSettings { start, end, step, fps, roi: tool_region(s) })
+}
+
+fn movie_options(s: State) -> MovieSettings fails { ProcessingError } {
+    match movie_input(s) {
+        .Valid(movie) => movie
+        .Invalid(_, message) => fail ProcessingError { message }
+    }
+}
+
+fn file_suffix(page: ToolPage) -> str {
+    match page { .Png => "png", .Tiff => "tif", .Bundle => "zip", .Movie => "mp4" }
+}
+
+fn export_size(s: State) -> (u64, u64) {
+    if s.is_3d { return projection_size(s.canvas_w, s.canvas_h, false) }
+    let r = tool_region(s)
+    if r.width > 0 { (r.width, r.height) } else { (s.pixel_width, s.pixel_height) }
+}
+
+// A resize may have queued an interactive render, or a deferred refinement
+// may still be outstanding. Resolve both before freezing a movie's geometry.
+priv fn refine_export(mut s: State) needs { std.tasks.Tasks } fails { ProcessingError } {
+    if !s.is_3d { return }
+    let (w, h) = export_size(s)
+    if s.interactive || s.render || s.refine_at > 0 || s.pixel_width != w || s.pixel_height != h {
+        s.refine_at = 0
+        redraw_image(mut s)
+        render_selection(mut s)
+    }
+    if s.render || s.pixel_width != w || s.pixel_height != h || s.pixels.len() != w * h * 4 {
+        fail ProcessingError { message: "Unable to render the current 3D view for export." }
+    }
+}
+
+fn choose_export(mut s: State) needs { ui.desktop.Host } fails { ProcessingError } {
+    let movie = s.tools.page == .Movie
+    let ext = file_suffix(s.tools.page)
+    let name = if movie {
+        s.tools.movie = movie_options(s)?
+        movie_name(s.path, s.doc.info, s.coords, s.time_axis, s.tools.movie)
+    } else {
+        frame_name(s.path, s.doc.info, s.coords, tool_region(s), ext)
+    }
+    let directory = std.path.parent(s.path) ?? "."
+    let opts = ui.desktop.SaveFileOptions {
+        title: .Some(if movie { "Export movie" } else { "Export frame" }),
+        prompt: .Some("Export"),
+        directory: .Some(directory.clone()), default_name: .Some(name.clone()),
+        allowed_extensions: [ext],
+    }
+    let path = ui.desktop.save_file(opts) catch {
+        ui.desktop.Error.Unsupported => {
+            s.tools.destination = .Manual
+            s.tools.path = std.path.join(directory, name)
+            return
+        }
+        ui.desktop.Error.InvalidInput { message } | ui.desktop.Error.Failed { message } | ui.desktop.Error.InvalidUrl { message } =>
+            fail ProcessingError { message }
+    }
+    if path is .Some(selected) {
+        s.tools.path = selected.clone()
+        s.tools.task = .Save
+    }
+}
+
+// The system picker confirms the chosen path, but it cannot know about the
+// per-channel TIFFs and warning report that may also be written.
+fn check_destination(mut s: State) -> bool needs { std.sys.Fs } fails { ProcessingError } {
+    let ext = file_suffix(s.tools.page)
+    let path = s.tools.path
+    if path.trim().is_empty() { fail ProcessingError { message: "Choose an output file." } }
+    let suffix = std.path.extension(path) ?? ""
+    let missing = suffix.is_empty()
+    if !missing && !std.text.eq_ignore_ascii_case(ext, suffix) {
+        fail ProcessingError { message: "Choose a file ending in .$ext." }
+    }
+    if missing { s.tools.path = "$path.$ext" }
+    let outputs = if s.tools.page == .Tiff {
+        tiff_paths(s.tools.path, s.doc.info)
+    } else {
+        Vec.new<str>()
+    }
+    if s.tools.page == .Movie {
+        outputs.push(std.path.with_extension(s.tools.path, "warnings.txt") ?? "${s.tools.path}.warnings.txt")
+    }
+    if s.tools.page != .Tiff { outputs.push(s.tools.path.clone()) }
+    let conflicts = Vec.new<str>()
+    let prompt = false
+    for output in outputs {
+        validate_output(output, s.path)?
+        if !(std.sys.Fs.exists(output) ?? false) { continue }
+        let picked = s.tools.destination == .Setup && !missing && output == s.tools.path
+        if !picked && !s.tools.conflicts.contains(output) { prompt = true }
+        // Keep the complete set, including an existing primary file the native
+        // picker confirmed. Rechecking after approval must not prompt in a loop.
+        conflicts.push(output.clone())
+    }
+    if !prompt { return true }
+    s.tools.destination = .Confirm
+    s.tools.conflicts = move conflicts
+    false
+}
+
+fn save_still(mut s: State) needs { std.sys.Fs } fails { ProcessingError } {
+    let path = s.tools.path
+    let png = s.tools.page != .Tiff
+    let tiffs = s.tools.page == .Bundle || s.tools.page == .Tiff
+    let count = save_still_set(path, s.doc.info, s.frame, s.pixels, s.pixel_width, s.pixel_height,
+                               tool_region(s), png, tiffs)?
+    let files = if count == 1 { "1 file" } else { "$count files" }
+    s.notice = if s.tools.page != .Tiff { "Saved ${short_name(path)}" }
+        else { "Exported $files to ${std.path.parent(path) ?? "."}" }
+    s.tools = Tools {}
+}
+
+fn open_movie(mut s: State, mut encoder: MovieEncoder)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { ProcessingError } {
+    let movie = movie_options(s)?
+    start_movie(mut encoder, s.tools.path, movie, s.pixel_width, s.pixel_height)?
+    s.tools.movie = movie
+    s.tools.movie_active = true
+    s.tools.task = .Movie
+    s.tools.encoded = 0
+    s.tools.warnings.clear()
+    s.tools.original_time = s.coords[s.time_axis]
+    s.tools.original_elapsed = s.elapsed.clone()
+    s.tools.original_width = s.pixel_width
+    s.tools.original_height = s.pixel_height
+}
+
+// Keep the raw display and its contrast/camera settings intact throughout.
+// Only the temporary coordinates and composite are displayed during encoding.
+fn restore_movie(mut s: State) {
+    s.coords[s.time_axis] = s.tools.original_time
+    s.elapsed = std.mem.replace(mut s.tools.original_elapsed, "")
+    if !s.tools.original_pixels.is_empty() {
+        let rgba = std.mem.replace(mut s.tools.original_pixels, [])
+        let (w, h) = (s.tools.original_width, s.tools.original_height)
+        present_pixels(mut s, move rgba, w, h)
+    }
+    s.tools.movie_active = false
+    s.tools.destination = .Setup
+    s.tools.conflicts.clear()
+    s.tools.task = .Idle
+    redraw_image(mut s)
+}
+
+priv fn black_composite(w: u64, h: u64) -> Vec<u8> {
+    let pixels = Vec.zeroed_u8(w * h * 4)
+    for i in 0..(w * h) { pixels[i * 4 + 3] = 255 }
+    move pixels
+}
+
+fn movie_pixels(s: State, coords: Vec<u64>, mut warnings: Vec<str>) -> Vec<u8>
+    needs { Reader, std.tasks.Tasks } fails { ReadError } {
+    if s.is_3d {
+        let volume = load_volume_for_movie(s.doc, coords, mut warnings)?
+        let w = s.tools.original_width
+        let h = s.tools.original_height
+        if warnings.len() == volume.planes.len() { return black_composite(w, h) }
+        let channels = s.volume_channels.clone()
+        auto_volume(volume, mut channels, false)
+        let texture = prepare_volume(volume, channels)
+        return project_volume_parallel(texture, s.camera, w, h, false)
+    }
+    let frame = read_movie_frame(s.doc, coords, mut warnings)?
+    // A negative display minimum could make zero-valued replacement data bright.
+    if !warnings.is_empty() { return black_composite(frame.width, frame.height) }
+    let channels = s.channels.clone()
+    auto_frame(frame, mut channels, false)
+    render_frame(frame, channels)
+}
+
+fn advance_movie(mut s: State, mut encoder: MovieEncoder)
+    needs { Reader, std.tasks.Tasks, std.sys.Process, std.sys.Fs } fails { ProcessingError } {
+    let movie = s.tools.movie
+    let index = s.tools.encoded
+    if index == movie_count(movie) {
+        let report = finish_movie(mut encoder, s.tools.warnings)?
+        s.notice = if report.is_empty() { "Saved ${short_name(s.tools.path)}" }
+            else { "Saved with ${s.tools.warnings.len()} substitutions. See ${short_name(report)}" }
+        restore_movie(mut s)
+        s.tools = Tools {}
+        return
+    }
+    let coords = s.coords.clone()
+    coords[s.time_axis] = movie.start + index * movie.step
+    let warnings = Vec.new<str>()
+    let rgba = movie_pixels(s, coords, mut warnings) catch {
+        ReadError { message } => fail ProcessingError { message }
+    }
+    for warning in move warnings { s.tools.warnings.push(move warning) }
+    push_movie(mut encoder, rgba)?
+    s.elapsed = elapsed_label(frame_metadata(s.doc, coords) ?? "")
+    if index == 0 { s.tools.original_pixels = std.mem.replace(mut s.pixels, []) }
+    let (w, h) = (s.tools.original_width, s.tools.original_height)
+    s.coords = move coords
+    present_pixels(mut s, move rgba, w, h)
+    s.tools.encoded += 1
+}
+
+fn tick_export(mut s: State, mut encoder: MovieEncoder)
+    needs { ui.desktop.Host, Reader, std.tasks.Tasks, std.sys.Env, std.sys.Process, std.sys.Fs } fails { ProcessingError } {
+    match s.tools.task {
+        .Choose => { s.tools.task = .Idle; choose_export(mut s)? }
+        .Save => {
+            s.tools.task = .Idle
+            if !check_destination(mut s)? { return }
+            refine_export(mut s)?
+            if s.tools.page == .Movie { open_movie(mut s, mut encoder)? }
+            else { save_still(mut s)? }
+        }
+        .Movie => advance_movie(mut s, mut encoder)?
+        .Abort => {
+            abort_movie(mut encoder)
+            restore_movie(mut s)
+            s.tools = Tools {}
+            s.notice = "Export canceled"
+        }
+        _ => {}
+    }
+}

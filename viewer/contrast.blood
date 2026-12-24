@@ -1,0 +1,147 @@
+namespace viewer
+
+pub fn default_channels(info: Info) -> Vec<Channel> {
+    let bits = if info.bits >= 1 && info.bits <= 16 { info.bits } else { 16 }
+    let high = if info.encoding == "float" { 1.0 }
+        else if info.storage_bits == 32 { 4294967295.0 }
+        else { ((1u64 << bits) - 1).to_f64() }
+    info.channels.map { c => Channel { color: c.color, high } }
+}
+
+// Counting the 16-bit values gives exact percentiles without sorting a copy
+// of the plane. The count table is also used for the 256-bin chart.
+priv struct Counts {
+    bins: Vec<u64> = Vec.filled(65536, 0)
+    total: u64 = 0
+    min: u64 = 65535
+    max: u64 = 0
+}
+
+priv fn count_samples(mut counts: Counts, frame: Frame, index: u64) {
+    if index >= frame.channels || !frame.original32.is_empty() || !renderable_frame(frame) { return }
+    let area = acquired_area(frame)
+    for y in area.y..(area.y + area.height) {
+        let start = (y * frame.width + area.x) * frame.channels + index
+        for x in 0..area.width {
+            let value = frame.pixels[start + x * frame.channels].to_u64()
+            counts.bins[value] += 1
+            counts.min = std.num.min(counts.min, value)
+            counts.max = std.num.max(counts.max, value)
+        }
+    }
+    counts.total += area.width * area.height
+}
+
+priv fn plot_counts(counts: Counts) -> Histogram {
+    let bins = Vec.filled<u64>(256, 0)
+    if counts.total == 0 { return Histogram { bins } }
+    let span = std.num.max(1, counts.max - counts.min)
+    for value in counts.min..=counts.max {
+        let bin = (value - counts.min) * 255 / span
+        bins[bin] += counts.bins[value]
+    }
+    Histogram { bins, min: counts.min.to_f64(), max: counts.max.to_f64() }
+}
+
+pub fn histogram(frame: Frame, channel: u64) -> Histogram {
+    if !frame.original32.is_empty() {
+        return histogram32_frame(frame, channel)
+    }
+    let counts = Counts {}
+    count_samples(mut counts, frame, channel)
+    plot_counts(counts)
+}
+
+pub fn volume_histogram(volume: Volume, channel: u64) -> Histogram {
+    if !volume.planes.is_empty() && !volume.planes[0].original32.is_empty() {
+        return histogram32_volume(volume, channel)
+    }
+    let counts = Counts {}
+    for z in 0..volume.planes.len() {
+        if z < volume.missing.len() && volume.missing[z] { continue }
+        count_samples(mut counts, volume.planes[z], channel)
+    }
+    plot_counts(counts)
+}
+
+priv fn count_percentile(counts: Counts, percentile: f64) -> f64 {
+    let position = percentile / 100.0 * (counts.total - 1).to_f64()
+    let rank = position.floor().to_u64()
+    let fraction = position - rank.to_f64()
+    let seen = 0u64
+    for value in counts.min..=counts.max {
+        seen += counts.bins[value]
+        if seen > rank {
+            if seen == rank + 1 && fraction > 0.0 {
+                for next in (value + 1)..=counts.max {
+                    if counts.bins[next] > 0 {
+                        return value.to_f64().lerp(next.to_f64(), fraction)
+                    }
+                }
+            }
+            return value.to_f64()
+        }
+    }
+    counts.max.to_f64()
+}
+
+priv fn sanitize_percentiles(mut channel: Channel) {
+    if !channel.low_pct.is_finite() { channel.low_pct = 0.1 }
+    if !channel.high_pct.is_finite() { channel.high_pct = 99.9 }
+    channel.low_pct = channel.low_pct.clamp(0.0, 99.999)
+    channel.high_pct = channel.high_pct.clamp(channel.low_pct + 0.001, 100.0)
+}
+
+priv fn apply_counts(counts: Counts, mut channel: Channel) {
+    if counts.total == 0 { return }
+    sanitize_percentiles(mut channel)
+    channel.low = count_percentile(counts, channel.low_pct)
+    let high = count_percentile(counts, channel.high_pct)
+    channel.high = if high > channel.low { high } else { channel.low + 1.0 }
+}
+
+priv fn auto_channel_window(frame: Frame, index: u64, mut channel: Channel) -> bool {
+    if !frame.original32.is_empty() { return auto_32(frame, index, mut channel) }
+    let counts = Counts {}
+    count_samples(mut counts, frame, index)
+    apply_counts(counts, mut channel)
+    counts.total > 0
+}
+
+pub fn auto_frame_channel(frame: Frame, index: u64, mut channel: Channel) {
+    let _ = auto_channel_window(frame, index, mut channel)
+}
+
+pub fn auto_frame(frame: Frame, mut channels: Vec<Channel>, force: bool) {
+    for i in 0..channels.len() {
+        if force || channels[i].live {
+            auto_frame_channel(frame, i, mut channels[i])
+        }
+    }
+}
+
+// A structure may only occur in one optical section. Use the outer envelope
+// of per-slice percentile windows, as in the original volume viewer.
+pub fn auto_volume_channel(volume: Volume, index: u64, mut channel: Channel) {
+    let low: f64 = 1.0e40
+    let high: f64 = -1.0e40
+    for z in 0..volume.planes.len() {
+        if z < volume.missing.len() && volume.missing[z] { continue }
+        if auto_channel_window(volume.planes[z], index, mut channel) {
+            low = low.min(channel.low)
+            high = high.max(channel.high)
+        }
+    }
+    if high > low {
+        channel.low = low
+        channel.high = high
+    }
+}
+
+pub fn auto_volume(volume: Volume, mut channels: Vec<Channel>, force: bool) {
+    for i in 0..channels.len() {
+        if force || channels[i].live {
+            auto_volume_channel(volume, i, mut channels[i])
+        }
+    }
+}

@@ -1,0 +1,23 @@
+namespace viewer
+
+pub struct ProcessingError {
+    pub message: str
+}
+
+// Half-open bounds in source pixels. The empty default selects the entire frame.
+@derive(Copy, Eq)
+pub struct Roi {
+    pub x: u64 = 0
+    pub y: u64 = 0
+    pub width: u64 = 0
+    pub height: u64 = 0
+}
+
+@derive(Copy, Eq)
+pub struct MovieSettings {
+    pub start: u64 = 0
+    pub end: u64 = 0
+    pub step: u64 = 1
+    pub fps: f64 = 10.0
+    pub roi: Roi = Roi {}
+}

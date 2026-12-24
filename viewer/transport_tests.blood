@@ -1,0 +1,353 @@
+namespace viewer
+
+priv fn stage_id() -> ui.Id {
+    ui.key("root").child("window").child("workspace").child("viewer")
+}
+
+test "transport shares the canvas width and stays outside the image with either inspector state" {
+    for width in [920.0f32, INITIAL_WIDTH] {
+        let s = state_fixture()
+        s.elapsed = "1000000:00:00.000"
+        s.doc.info.axes[0].name = "NE Time"
+        s.doc.info.axes[0].size = 500
+        resize_viewer(mut s, ui.Size { w: width, h: 620.0 })
+        fit_image(mut s)
+        let w = ui.Scene.open<Msg>(512, width, 620.0)
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        w.prefer(.Instant)
+        let deck = stage_id().child("transport")
+        for visible in [true, false, true] {
+            if visible != s.inspector_visible { update_viewer(mut s, .Inspector); w.invalidate() }
+            let _ = w.step(s, mut shell, text)
+            let box = fixture_rect(w, stage_id().child("canvas"))
+            let row = fixture_rect(w, deck)
+            let track = fixture_rect(w, deck.child("timeline").child("track"))
+            let more = fixture_rect(w, deck.child("step").child("more"))
+            assert box.w == s.canvas_w && box.h == s.canvas_h
+            assert row.y == box.y + box.h && row.w == box.w && row.y + row.h == s.window_h - STATUS_HEIGHT
+            assert track.w >= 120.0 && more.x + more.w <= row.x + row.w
+            let clock = if w.rect_of(deck.child("clock")).is_none() { deck.child("timeline") } else { deck.child("clock") }
+            let elapsed = fixture_rect(w, clock.child("elapsed"))
+            assert elapsed.y >= row.y && elapsed.y + elapsed.h <= row.y + row.h
+            // The same image pixel remains under the cursor during zoom.
+            let r = image_bounds(s)
+            let x = box.x + r.x + 3.5 * s.viewport.zoom
+            let y = box.y + r.y + 1.5 * s.viewport.zoom
+            w.input(mut s, .Wheel { x, y, dy: -1.0 })
+            assert s.viewport.probe.starts_with("X 3   Y 1")
+            update_viewer(mut s, .ToggleRoi)
+            let z = s.viewport.zoom
+            w.input(mut s, .Down { x, y })
+            w.input(mut s, .Up { x: x + z, y: y + z })
+            assert s.roi == (Roi { x: 3, y: 1, width: 2, height: 2 })
+        }
+        s.doc.info.axes[0].size = 1
+        s.time_axis = axis_index(s.doc.info, "time")
+        resize_viewer(mut s, ui.Size { w: width, h: 620.0 })
+        w.invalidate()
+        let _ = w.step(s, mut shell, text)
+        assert w.rect_of(deck).is_none() && transport_height(s) == 0.0
+        let box = fixture_rect(w, stage_id().child("canvas"))
+        assert box.h == s.canvas_h && box.y + box.h == s.window_h - STATUS_HEIGHT
+    }
+}
+
+test "transport seeks both endpoints on release and combines time with pending Z" {
+    for volume in [false, true] {
+        let s = state_fixture()
+        s.is_3d = volume
+        s.coords[1] = 1
+        s.playing = true
+        resize_viewer(mut s, ui.Size { w: 920.0, h: 620.0 })
+        let w = ui.Scene.open<Msg>(512, s.window_w, s.window_h)
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        w.prefer(.Instant)
+        let _ = w.step(s, mut shell, text)
+        let deck = stage_id().child("transport")
+        let rail = fixture_rect(w, deck.child("timeline").child("track"))
+        let y = rail.y + rail.h / 2.0
+        let left = rail.x + THUMB / 2.0
+        let right = rail.x + rail.w - THUMB / 2.0
+        w.input(mut s, .Down { x: left, y })
+        w.input(mut s, .Move { x: (left + right) / 2.0, y })
+        assert !s.playing && !s.busy && s.request.is_none() && shown_coordinate(s, 0) == 3
+        w.input(mut s, .Move { x: right, y })
+        assert s.pending_coord == 6 && s.coords == [2, 1] && !s.busy
+        w.input(mut s, .Up { x: right, y })
+        assert s.pending_axis == std.u64.MAX && s.requested_coords == [6, 1] && s.busy
+        let .Some(job) = s.request else { assert false; return }
+        assert job.is_3d == volume
+        update_viewer(mut s, .Navigate(1, true))
+        let _ = w.step(s, mut shell, text)
+        w.input(mut s, .Down { x: right, y })
+        w.input(mut s, .Move { x: left, y })
+        assert shown_coordinate(s, 0) == 0 && s.requested_coords == [6, 1]
+        w.input(mut s, .Up { x: left, y })
+        assert s.deferred_coords[0] == 0 && s.deferred_coords[1] == (if volume { 1 } else { 2 })
+    }
+}
+
+test "transport time field keeps caret and shortcuts when the inspector closes" {
+    let s = state_fixture()
+    s.doc.info.axes[0].size = 500
+    s.coords[0] = 27
+    let w = ui.Scene.open<Msg>(512, s.window_w, s.window_h)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    w.prefer(.Instant)
+    let _ = w.step(s, mut shell, text)
+    let field = stage_id().child("transport").child("value")
+    let r = fixture_rect(w, field)
+    let x = r.x + r.w - 4.0
+    let y = r.y + r.h / 2.0
+    w.input(mut s, .Down { x, y })
+    w.input(mut s, .Up { x, y })
+    let _ = w.step(s, mut shell, text)
+    w.input(mut s, .Key { key: .Char { ch: 'i' }, mods: ui.Mods { cmd: true, shift: true } })
+    let _ = w.step(s, mut shell, text)
+    assert !s.inspector_visible && s.time_focused && w.focused() == field
+    w.input(mut s, .Key { key: .Space })
+    w.input(mut s, .Key { key: .Left })
+    assert !s.busy && !s.playing
+    w.input(mut s, .Commit { text: "1", composed: false })
+    assert s.requested_coords == [217, 0]
+}
+
+test "transport buttons change speed, wrap by playback stride and pause in a volume" {
+    let s = state_fixture()
+    s.coords = [5, 1]
+    update_viewer(mut s, .View3D(true))
+    let w = ui.Scene.open<Msg>(512, s.window_w, s.window_h)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    w.prefer(.Instant)
+    let deck = stage_id().child("transport")
+    let _ = w.step(s, mut shell, text)
+    fixture_click(mut w, mut s, deck.child("rate").child("speed"))
+    fixture_click(mut w, mut s, deck.child("step").child("more"))
+    fixture_click(mut w, mut s, deck.child("player").child("play"))
+    assert s.fps == 15 && s.step == 2 && s.playing
+    advance_time(mut s, 100)
+    assert s.requested_coords == [0, 1] && s.next_frame == 66666766
+    assert shown_coordinate(s, 0) == 5
+    let _ = w.step(s, mut shell, text)
+    fixture_click(mut w, mut s, deck.child("player").child("play"))
+    fixture_click(mut w, mut s, deck.child("step").child("less"))
+    fixture_click(mut w, mut s, deck.child("player").child("next"))
+    assert !s.playing && s.step == 1 && s.deferred_coords == [1, 1]
+}
+
+test "transport ignores releases captured before inspector toggles and window resizes" {
+    let s = state_fixture()
+    let w = ui.Scene.open<Msg>(512, s.window_w, s.window_h)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    w.prefer(.Instant)
+    let id = stage_id().child("transport").child("timeline").child("track")
+    let _ = w.step(s, mut shell, text)
+    for panel in [true, false] {
+        let rail = fixture_rect(w, id)
+        let y = rail.y + rail.h / 2.0
+        w.input(mut s, .Down { x: rail.x + 6.0, y })
+        assert s.pending_axis == 0
+        if panel {
+            w.input(mut s, .Key { key: .Char { ch: 'i' }, mods: ui.Mods { cmd: true, shift: true } })
+        } else {
+            w.input(mut s, .Resize { width: 920.0, height: 620.0 })
+            resize_viewer(mut s, w.vp())
+            w.invalidate()
+        }
+        let _ = w.step(s, mut shell, text)
+        let new_rail = fixture_rect(w, id)
+        assert new_rail.w != rail.w && s.pending_axis == std.u64.MAX
+        let x = new_rail.x + new_rail.w - 6.0
+        w.input(mut s, .Move { x, y })
+        w.input(mut s, .Up { x, y })
+        assert s.pending_axis == std.u64.MAX && !s.busy && s.request.is_none()
+    }
+    fixture_click(mut w, mut s, id)
+    assert s.requested_coords == [3, 0]
+}
+
+test "transport keeps a newer sparse selection and surfaces an unsuperseded failure once" {
+    provide { Reader } {
+        let s = state_fixture()
+        s.doc.info.axes = [Axis { name: "Z", kind: "z", size: 2 }, Axis { name: "Time", kind: "time", size: 2 }]
+        s.time_axis = 1
+        s.z_axis = 0
+        s.coords = [0, 1]
+        update_viewer(mut s, .Navigate(1, false))
+        update_viewer(mut s, .Navigate(0, true))
+        assert s.requested_coords == [0, 0] && s.deferred_coords == [1, 0]
+        s.request = .None
+        accept_selection(mut s, Prepared { error: "Z=0, Time=0 missing" })
+        resume_selection(mut s)
+        assert s.error.is_empty() && s.busy && s.requested_coords == [1, 0]
+        // A repeated command for the same selection must not mask an error
+        // or create a retry loop. A captured preview must also disappear.
+        update_viewer(mut s, .Coordinate(1, "0"))
+        assert s.deferred_coords == s.requested_coords
+        let drag = ui.DragEvent {
+            kind: .Start, x: 90.0, y: 1.0, start_x: 90.0, start_y: 1.0, dx: 0.0, dy: 0.0,
+            rect: ui.Rect.new(0.0, 0.0, 100.0, 26.0),
+        }
+        update_viewer(mut s, .Slide(1, drag))
+        assert s.pending_axis == 1
+        s.request = .None
+        accept_selection(mut s, Prepared { error: "Read failed" })
+        resume_selection(mut s)
+        assert s.error == "Read failed" && s.pending_axis == std.u64.MAX && !s.busy && s.deferred_coords.is_empty()
+        update_viewer(mut s, .Dismiss)
+        update_viewer(mut s, .Slide(1, ui.DragEvent { kind: .End, x: 0.0, ..drag }))
+        assert s.request.is_none() && s.error.is_empty() && s.coords == [0, 1]
+    }
+}
+
+test "transport does not preserve stale probe coordinates across nonpointer transforms" {
+    let s = state_fixture()
+    let w = ui.Scene.open<Msg>(512, s.window_w, s.window_h)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    w.prefer(.Instant)
+    let _ = w.step(s, mut shell, text)
+    let box = fixture_rect(w, stage_id().child("canvas"))
+    let keys: Vec<u32> = ['1', '0', '=']
+    for key in keys {
+        let r = image_bounds(s)
+        w.input(mut s, .Move { x: box.x + r.x + s.viewport.zoom * 1.5, y: box.y + r.y + s.viewport.zoom * 1.5 })
+        assert s.viewport.probe.starts_with("X 1   Y 1")
+        w.input(mut s, .Key { key: .Char { ch: key }, mods: ui.Mods { cmd: true } })
+        assert s.viewport.probe.is_empty()
+        let _ = w.step(s, mut shell, text)
+    }
+    w.input(mut s, .Move { x: box.x + box.w / 2.0, y: box.y + box.h / 2.0 })
+    assert !s.viewport.probe.is_empty()
+    resize_viewer(mut s, ui.Size { w: 920.0, h: 620.0 })
+    assert s.viewport.probe.is_empty()
+}
+
+test "optional public ND2 transport follows accepted volumes and releases its space on file replacement" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Reader } {
+        let s = State {}
+        defer { if s.doc.handle != 0 { close_document(s.doc) } }
+        resize_viewer(mut s, ui.Size { w: 920.0, h: 620.0 })
+        let height = s.canvas_h
+        assert !has_transport(s) && height == 620.0 - HEADER_HEIGHT - TOOLBAR_HEIGHT - STATUS_HEIGHT
+        let .Some(samples) = std.sys.Env.var_non_empty("ND2_TEST_SAMPLES") else { return }
+        let volume = Launch { path: std.path.join(samples, "dims_z5t3c2y32x32.nd2"), coords: [2, 1], is_3d: true }
+        let job = initial_request(volume, s.canvas_w, height)
+        accept_selection(mut s, prepare_selection(move job)?)
+        assert s.is_3d && !s.render && has_transport(s) && s.canvas_h == height - TRANSPORT_HEIGHT
+        assert s.pixel_height.to_f32() == s.canvas_h && s.pixel_width.to_f32() == s.canvas_w
+        let previous = s.elapsed.clone()
+        update_viewer(mut s, .Play)
+        advance_time(mut s, 100)
+        assert s.requested_coords == [0, 1] && shown_coordinate(s, 0) == 2 && s.elapsed == previous
+        let .Some(next) = std.mem.replace(mut s.request, .None) else { assert false; return }
+        accept_selection(mut s, prepare_selection(move next)?)
+        advance_time(mut s, 100000100)
+        assert s.requested_coords == [1, 1] && shown_coordinate(s, 0) == 0 && s.coords == [0, 1]
+        assert s.elapsed == elapsed_label(s.metadata)
+        let .Some(second) = std.mem.replace(mut s.request, .None) else { assert false; return }
+        accept_selection(mut s, prepare_selection(move second)?)
+        s.time_focused = true
+        request_open(mut s, std.path.join(samples, "dims_c1y32x32.nd2"))
+        let .Some(still) = std.mem.replace(mut s.request, .None) else { assert false; return }
+        accept_selection(mut s, prepare_selection(move still)?)
+        assert !has_transport(s) && !s.time_focused && s.elapsed.is_empty() && !s.playing
+        assert s.canvas_h == height && !s.is_3d && image_bounds(s).h == height - 2.0 * GAP_L
+    }
+}
+
+test "transport keeps its drag geometry when an incoming frame has no timestamp" {
+    provide { Reader } {
+        for width in [920.0f32, INITIAL_WIDTH] {
+            let s = state_fixture()
+            s.elapsed = "00:00:23.496"
+            resize_viewer(mut s, ui.Size { w: width, h: 620.0 })
+            let w = ui.Scene.open<Msg>(512, s.window_w, s.window_h)
+            let shell = ui.FakeShell {}
+            let text = ui.OutlineText {}
+            w.prefer(.Instant)
+            update_viewer(mut s, .Navigate(0, true))
+            let .Some(job) = std.mem.replace(mut s.request, .None) else { assert false; return }
+            let result = Prepared { job, frame: s.frame.clone(), charts: s.charts.clone(), rgba: s.pixels.clone() }
+            let _ = w.step(s, mut shell, text)
+            let id = stage_id().child("transport").child("timeline").child("track")
+            let rail = fixture_rect(w, id)
+            let x = rail.x + rail.w / 2.0
+            let y = rail.y + rail.h / 2.0
+            w.input(mut s, .Down { x, y })
+            assert s.pending_axis == 0
+            accept_window_selection(mut w, mut s, move result)
+            let _ = w.step(s, mut shell, text)
+            let after = fixture_rect(w, id)
+            assert s.elapsed.is_empty() && s.pending_axis == 0
+            assert after.x == rail.x && after.y == rail.y && after.w == rail.w
+            w.input(mut s, .Up { x: after.x + after.w - THUMB / 2.0, y })
+            assert s.requested_coords == [6, 0]
+        }
+    }
+}
+
+test "transport fit and interactive zoom share one upper bound for tiny images" {
+    let s = state_fixture()
+    s.frame = Frame { width: 2, height: 1, channels: 1, pixels: [0, 1] }
+    update_viewer(mut s, .Fit)
+    assert s.viewport.zoom == MAX_ZOOM
+    update_viewer(mut s, .Zoom(1.2))
+    assert s.viewport.zoom == MAX_ZOOM
+    zoom_at(mut s, 1.2, 100.0, 120.0)
+    assert s.viewport.zoom == MAX_ZOOM
+    update_viewer(mut s, .Zoom(0.8))
+    assert s.viewport.zoom < MAX_ZOOM
+}
+
+test "optional public ND2 transport and Z editors release native focus only after a successful open" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Reader } {
+        let s = State {}
+        let w = ui.Scene.open<Msg>(512, s.window_w, s.window_h)
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        w.prefer(.Instant)
+        let _ = w.step(s, mut shell, text)
+        let time = stage_id().child("transport").child("value")
+        let z = ui.key("root").child("window").child("workspace").child("sidebar")
+            .child("position").child("axis-1").child("selection").child("value")
+        w.input(mut s, .Key { key: .Char { ch: 'o' }, mods: ui.Mods { cmd: true } })
+        assert s.open_picker && w.rect_of(time).is_none() && w.rect_of(z).is_none()
+        s.open_picker = false
+        let .Some(samples) = std.sys.Env.var_non_empty("ND2_TEST_SAMPLES") else { return }
+        let path = std.path.join(samples, "dims_z5t3c2y32x32.nd2")
+        defer { if s.doc.handle != 0 { close_document(s.doc) } }
+        request_open(mut s, path)
+        let .Some(first) = std.mem.replace(mut s.request, .None) else { assert false; return }
+        accept_window_selection(mut w, mut s, prepare_selection(move first)?)
+        let _ = w.step(s, mut shell, text)
+        for id in [time, z] {
+            w.input(mut s, .Focus { id })
+            let _ = w.step(s, mut shell, text)
+            w.input(mut s, .Key { key: .Char { ch: 'o' }, mods: ui.Mods { cmd: true } })
+            assert s.open_picker
+            s.open_picker = false
+            w.input(mut s, .Cancel)
+            assert w.focused() == id && (s.time_focused || s.coordinate_focused)
+            accept_window_selection(mut w, mut s, Prepared { error: "Cannot open this file" })
+            assert w.focused() == id && (s.time_focused || s.coordinate_focused)
+            let _ = w.step(s, mut shell, text)
+            w.input(mut s, .Key { key: .Escape })
+            let _ = w.step(s, mut shell, text)
+            assert s.error.is_empty() && (w.focused() == id) == (s.time_focused || s.coordinate_focused)
+            w.input(mut s, .Focus { id })
+            request_open(mut s, path)
+            let .Some(open) = std.mem.replace(mut s.request, .None) else { assert false; return }
+            accept_window_selection(mut w, mut s, prepare_selection(move open)?)
+            let _ = w.step(s, mut shell, text)
+            assert w.focused() != id && !s.time_focused && !s.coordinate_focused
+        }
+        w.input(mut s, .Key { key: .Right })
+        assert s.requested_coords == [1, 0]
+    }
+}

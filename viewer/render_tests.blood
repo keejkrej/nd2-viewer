@@ -1,0 +1,151 @@
+namespace viewer
+
+test "additive false colour preserves row order, clamps highlights and respects gain" {
+    let frame = Frame {
+        width: 2, height: 2, channels: 2
+        pixels: [10, 110, 110, 10, 60, 60, 4000, 4000]
+    }
+    let channels: Vec<Channel> = [
+        Channel { color: 0xff4000, low: 10.0, high: 110.0 },
+        Channel { color: 0x0080ff, low: 10.0, high: 110.0 },
+    ]
+    assert render_frame(frame, channels) == [
+        0, 128, 255, 255, 255, 64, 0, 255,
+        128, 96, 128, 255, 255, 192, 255, 255,
+    ]
+    channels[0].enabled = false
+    channels[1].gain = 2.0
+    let image = render_frame(frame, channels)
+    assert image[4] == 0 && image[6] == 0 && image[10] == 255
+    channels[0].enabled = true
+    channels[0].color = 0xffffff
+    let bright = render_frame(frame, channels)
+    assert bright[12] == 255 && bright[13] == 255 && bright[14] == 255
+}
+
+test "histogram bounds count only the selected 16-bit component" {
+    let frame = Frame { width: 3, height: 1, channels: 2, pixels: [0, 500, 5000, 500, 65535, 600] }
+    let hist = histogram(frame, 1)
+    assert hist.min == 500.0 && hist.max == 600.0 && hist.bins.len() == 256
+    assert hist.bins[0] == 2 && hist.bins[255] == 1
+    let channel = Channel { low_pct: 25.0, high_pct: 75.0 }
+    auto_frame_channel(frame, 0, mut channel)
+    assert channel.low == 2500.0 && channel.high == 35267.5
+}
+
+test "live auto ignores rare hot pixels and one-shot auto leaves live flags alone" {
+    let pixels = Vec.filled<u16>(2000, 20)
+    pixels[0] = 65535
+    for i in 1..500u64 { pixels[i] = 250 }
+    let frame = Frame { width: 100, height: 20, channels: 1, pixels }
+    let channels = default_channels(Info { bits: 12, channels: [ChannelInfo {}] })
+    assert channels[0].high == 4095.0
+    channels[0].live = false
+    auto_frame(frame, mut channels, false)
+    assert channels[0].high == 4095.0
+    auto_frame(frame, mut channels, true)
+    assert channels[0].low == 20.0 && channels[0].high == 250.0 && !channels[0].live
+    channels[0].live = true
+    channels[0].high_pct = 100.0
+    auto_frame(frame, mut channels, false)
+    assert channels[0].high == 65535.0
+}
+
+test "flat planes give a finite window and invalid frames return no image" {
+    let frame = Frame { width: 1, height: 1, channels: 1, pixels: [500] }
+    let channel = Channel { low_pct: 101.0, high_pct: 0.0 }
+    auto_frame_channel(frame, 0, mut channel)
+    assert channel.low == 500.0 && channel.high > channel.low
+    assert channel.low_pct < channel.high_pct && channel.high_pct <= 100.0
+    assert render_frame(frame, [channel]) == [0, 0, 0, 255]
+    assert render_frame(Frame { width: std.u64.MAX, height: 2, channels: 1 }, [channel]).len() == 0
+}
+
+test "stack auto includes bright sections and keeps the plane channels independent" {
+    let volume = Volume { planes: [
+        Frame { width: 2, height: 1, channels: 1, pixels: [10, 40] },
+        Frame { width: 2, height: 1, channels: 1, pixels: [30, 65000] },
+    ] }
+    let channels: Vec<Channel> = [Channel { low_pct: 0.0, high_pct: 100.0 }]
+    let copy = channels.clone()
+    auto_volume(volume, mut channels, true)
+    assert channels[0].low == 10.0 && channels[0].high == 65000.0
+    assert copy[0].low == 0.0 && copy[0].high == 65535.0
+    let hist = volume_histogram(volume, 0)
+    assert hist.min == 10.0 && hist.max == 65000.0
+}
+
+test "floating-point channels retain signed values and exclude nonfinite observations" {
+    let frame = Frame {
+        width: 6, height: 1, channels: 1, floating: true,
+        original32: [0xbf800000, 0, 0x3f800000, 0x7fc00000, 0x7f800000, 0xff800000],
+    }
+    let channel = Channel { low_pct: 0.0, high_pct: 100.0 }
+    auto_frame_channel(frame, 0, mut channel)
+    assert channel.low == -1.0 && channel.high == 1.0
+    let pixels = render_frame(frame, [channel])
+    assert pixels[0] == 0 && pixels[4] == 128 && pixels[8] == 255
+    assert pixels[12] == 0 && pixels[16] == 0 && pixels[20] == 0
+    let hist = histogram(frame, 0)
+    assert hist.min == -1.0 && hist.max == 1.0
+    assert hist.bins[0] == 1 && hist.bins[127] == 1 && hist.bins[255] == 1
+    frame.bounds = PlaneBounds { x: 1, width: 5, height: 1 }
+    let crop = histogram(frame, 0)
+    assert crop.min == 0.0 && crop.max == 1.0 && crop.bins[0] == 1 && crop.bins[255] == 1
+}
+
+test "wide integer percentiles include every alternating column and rare endpoints" {
+    let frame = Frame { width: 1024, height: 1024, channels: 1, original32: Vec.filled(1024 * 1024, 7) }
+    for i in 0..(512u64 * 1024) { frame.original32[2 * i + 1] = 1000000 }
+    frame.original32[1023] = 4294967295
+    let c = Channel {}
+    auto_frame_channel(frame, 0, mut c)
+    assert c.low == 7.0 && c.high == 1000000.0
+    c.high_pct = 100.0
+    auto_frame_channel(frame, 0, mut c)
+    assert c.low == 7.0 && c.high == 4294967295.0
+}
+
+test "wide float percentiles exclude regularly spaced NaNs without missing finite columns" {
+    let frame = Frame {
+        width: 1024, height: 1024, channels: 1, floating: true,
+        original32: Vec.filled(1024 * 1024, 0x7fc00000),
+    }
+    for i in 0..(256u64 * 1024) {
+        frame.original32[4 * i + 1] = 0xbf800000
+        frame.original32[4 * i + 2] = 0x3f000000
+        frame.original32[4 * i + 3] = 0x40000000
+    }
+    let c = Channel {}
+    auto_frame_channel(frame, 0, mut c)
+    assert c.low == -1.0 && c.high == 2.0
+    c.low_pct = 50.0
+    auto_frame_channel(frame, 0, mut c)
+    assert c.low == 0.5 && c.high == 2.0
+}
+
+test "exact wide percentiles interpolate across distinct high-word buckets" {
+    let floating = Frame {
+        width: 4, height: 1, channels: 1, floating: true,
+        original32: [0x40000000, 0xc0000000, 0x3f800000, 0xbf800000],
+    }
+    let c = Channel {low_pct: 25.0, high_pct: 75.0}
+    auto_frame_channel(floating, 0, mut c)
+    assert c.low == -1.25 && c.high == 1.25
+}
+
+test "oversized GPU previews average the entire field while source pixels remain unchanged" {
+    let pixels = Vec.zeroed_u8(32768 * 4 * 4)
+    for i in 0..(32768u64 * 4) {
+        pixels[4 * i] = if i % 2 == 0 { 255 } else { 0 }
+        pixels[4 * i + 3] = 255
+    }
+    let preview = downsample_for_display(pixels, 32768, 4)
+    assert preview.width == 16384 && preview.height == 2 && preview.rgba.len() == 16384 * 2 * 4
+    assert preview.rgba[0] == 128 && preview.rgba[preview.rgba.len() - 4] == 128
+    assert preview.rgba[3] == 255 && pixels[0] == 255 && pixels[4] == 0
+    let column = downsample_for_display(pixels, 1, 131072)
+    assert column.width == 1 && column.height == 16384 && column.rgba[0] == 128
+    assert downsample_for_display(pixels, 512, 256).rgba.is_empty()
+    assert downsample_for_display(pixels, std.u64.MAX, 2).rgba.is_empty()
+}

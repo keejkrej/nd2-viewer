@@ -1,0 +1,159 @@
+namespace viewer
+
+test "PNG export round-trips clipped RGBA pixels and refuses a wrong extension" {
+    provide { std.sys.MemFs } {
+        let rgba: Vec<u8> = [
+            255, 0, 0, 255, 1, 2, 3, 255,
+            0, 0, 255, 255, 5, 6, 7, 255,
+        ]
+        let roi = Roi { x: 1, width: 4, height: 2 }
+        assert save_still_set("crop.png", Info {}, Frame {}, rgba, 2, 2, roi, true, false)? == 1
+        let encoded = std.sys.Fs.read("crop.png")?
+        let decoded = image.png_decode(encoded, image.Caps {}, .Libpng)?
+        assert decoded.w == 1 && decoded.h == 2
+        assert decoded.pixels == [1, 2, 3, 255, 5, 6, 7, 255]
+        assert (try save_still_set("source.nd2", Info {}, Frame {}, rgba, 2, 2, roi, true, false)).is_err()
+        assert (try save_still_set("crop.png", Info {}, Frame {}, [], 2, 2, roi, true, false)).is_err()
+        assert std.sys.Fs.read("crop.png")? == encoded
+    }
+}
+
+test "TIFF exports isolate cropped interleaved samples in original little-endian words" {
+    provide { std.sys.MemFs } {
+        let info = Info { width: 2, height: 2, bits: 12, storage_bits: 16, dx: 0.25, dy: 0.5,
+            channels: [ChannelInfo { name: "Blue" }, ChannelInfo { name: "Red" }] }
+        let frame = Frame { width: 2, height: 2, channels: 2, pixels: [9, 99, 1024, 4095, 8, 88, 256, 2] }
+        let roi = Roi { x: 1, width: 1, height: 2 }
+        assert save_still_set("plane.png", info, frame, [], 0, 0, roi, false, true)? == 2
+        let paths = tiff_paths("plane.png", info)
+        assert paths == ["plane_C1_Blue.tif", "plane_C2_Red.tif"]
+        let blue = std.sys.Fs.read(paths[0])?
+        let red = std.sys.Fs.read(paths[1])?
+        assert blue.slice(0, 8) == [73, 73, 42, 0, 8, 0, 0, 0]
+        assert blue.slice(blue.len() - 4, blue.len()) == [0, 4, 0, 1]
+        assert red.slice(red.len() - 4, red.len()) == [255, 15, 2, 0]
+    }
+}
+
+test "raw TIFF preserves 8-bit samples and 32-bit floating point and unsigned payloads exactly" {
+    let image8 = Frame { width: 2, height: 1, channels: 1, pixels: [1, 250] }
+    let bytes = encode_tiff(image8, Info { storage_bits: 8 }, 0, Roi {})?
+    assert bytes.view_of()[bytes.len() - 1] == 250 && bytes.view_of()[bytes.len() - 2] == 1
+    let image32 = Frame { width: 2, height: 1, channels: 1,
+        original32: [0x7fc01234, 0xff87abba], floating: true }
+    let floating = encode_tiff(image32, Info { storage_bits: 32, encoding: "float" }, 0, Roi {})?
+    let encoded = std.bytes.Bytes.into_vec(move floating)
+    assert encoded[10 + 14 * 12 + 8] == 3
+    assert encoded.slice(encoded.len() - 8, encoded.len()) == [52, 18, 192, 127, 186, 171, 135, 255]
+    image32.floating = false
+    let integers = encode_tiff(image32, Info { storage_bits: 32 }, 0, Roi {})?
+    let raw = std.bytes.Bytes.into_vec(move integers)
+    assert raw[10 + 14 * 12 + 8] == 1
+    assert raw.slice(raw.len() - 8, raw.len()) == encoded.slice(encoded.len() - 8, encoded.len())
+}
+
+// Reference sums come from a direct SDK read of sequence zero.
+test "optional public ND2 crop matches both raw SDK channel sums" {
+    provide { std.sys.Host, Reader } {
+        let samples = std.sys.Env.var("ND2_TEST_SAMPLES") ?? ""
+        if samples.is_empty() { return }
+        let doc = open_document(std.path.join(samples, "dims_p4z5t3c2y32x32.nd2"))?
+        defer close_document(doc)
+        let frame = read_frame(doc, doc.info.first)?
+        let roi = Roi { x: 3, y: 4, width: 27, height: 26 }
+        let expected: Vec<u64> = [69273, 69202]
+        for i in 0..expected.len() {
+            let tiff = encode_tiff(frame, doc.info, i, roi)?
+            let offset = tiff.len() - roi.width * roi.height * 2
+            let sum = 0u64
+            for p in 0..(roi.width * roi.height) {
+                sum += std.bytes.load_u16_le(tiff.view_of(), offset + p * 2).to_u64()
+            }
+            assert sum == expected[i]
+        }
+    }
+}
+
+test "ZIP export never publishes a partial archive or overwrites its loose siblings" {
+    provide { std.sys.MemFs } {
+        let info = Info { width: 1, height: 1, storage_bits: 8, channels: [ChannelInfo {}, ChannelInfo {}] }
+        let frame = Frame { width: 1, height: 1, channels: 2, pixels: [12, 23] }
+        let rgba: Vec<u8> = [100, 120, 255, 255]
+        let path = "sample.ZIP"
+        std.sys.write_text(path, "existing archive")?
+        std.sys.write_text("sample.png", "existing PNG")?
+        std.sys.write_text("sample_C1.tif", "existing TIFF")?
+        assert (try save_still_set("sample.png", info, frame, rgba, 1, 1, Roi {}, true, true)).is_err()
+        assert (try save_still_set(path, info, frame, rgba, 12000, 12000, Roi {}, true, true)).is_err()
+        // Discover an invalid second channel after the PNG and C1 were encoded.
+        frame.pixels[1] = 4200
+        assert (try save_still_set(path, info, frame, rgba, 1, 1, Roi {}, true, true)).is_err()
+        assert std.sys.Fs.read_text(path)? == "existing archive"
+        frame.pixels[1] = 23
+        assert save_still_set(path, info, frame, rgba, 1, 1, Roi {}, true, true)? == 1
+        let bytes = std.sys.Fs.read(path)?
+        let archive = zip.Archive.from_bytes(bytes.view_of())?
+        assert archive.entries().len() == 3
+        assert archive.bytes("sample.png", zip.Options.default())?[0] == 137
+        assert archive.bytes("sample_C1.tif", zip.Options.default())?[0] == 73
+        assert archive.bytes("sample_C2.tif", zip.Options.default())?[0] == 73
+        assert std.sys.Fs.read_text("sample.png")? == "existing PNG"
+        assert std.sys.Fs.read_text("sample_C1.tif")? == "existing TIFF"
+        assert !std.sys.Fs.exists("sample_C2.tif")?
+    }
+}
+
+test "ZIP paths stay flat and preserve ordinary UTF-8 archive names" {
+    assert zip_preview_name("/tmp/acquisition 1.β.zip") == "acquisition 1.β.png"
+    assert zip_preview_name("...zip") == "frame.png"
+    assert zip_preview_name("CON.zip") == "_CON.png"
+    assert zip_preview_name("aux.scan.zip") == "_aux.scan.png"
+    assert zip_preview_name("Lpt3.zip") == "_Lpt3.png"
+    assert zip_preview_name("COM10.zip") == "COM10.png"
+    let long = ""
+    for _ in 0..120u64 { long.push("λ") }
+    let info = Info { channels: [ChannelInfo { name: long.clone() }] }
+    let member = tiff_paths(zip_preview_name("$long.zip"), info)[0]
+    assert member.len() <= 255 && member.contains("_C1_") && member.ends_with(".tif")
+    let preview = zip_preview_name("export/..\\other:area\n2026.zip")
+    assert !preview.starts_with(".") && !preview.contains("\\") && !preview.contains(":")
+    assert !preview.contains("/") && !preview.contains("\n")
+}
+
+test "a failed last rename restores every overwritten file and removes newly installed outputs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("nd2-rollback-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let a = dir.join("old.png")?
+        let b = dir.join("new.tif")?
+        let c = dir.join("old.tif")?
+        std.sys.write_text(a, "first original")?
+        std.sys.write_text(c, "last original")?
+        let batch = begin_export([a.clone(), b.clone(), c.clone()])?
+        defer discard_export(batch)
+        std.sys.write_text(batch.files[0].staged, "first replacement")?
+        std.sys.write_text(batch.files[1].staged, "new")?
+        // The third staged file has disappeared by the time we publish it.
+        assert (try publish_export(mut batch)).is_err()
+        assert !batch.keep_backups
+        assert std.sys.Fs.read_text(a)? == "first original"
+        assert !std.sys.Fs.exists(b)?
+        assert std.sys.Fs.read_text(c)? == "last original"
+    }
+}
+
+test "export rejects links and directories and leaves a concurrent replacement untouched" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("original.nd2", "source")?
+        std.sys.Fs.symlink("original.nd2", "link.png")?
+        std.sys.Fs.create_dir("folder.tif")?
+        assert (try validate_output("link.png", "original.nd2")).is_err()
+        assert (try validate_output("folder.tif", "original.nd2")).is_err()
+        let batch = begin_export(["frame.png"])?
+        defer discard_export(batch)
+        std.sys.write_text(batch.files[0].staged, "planned")?
+        std.sys.write_text("frame.png", "another writer")?
+        assert (try publish_export(mut batch)).is_err()
+        assert std.sys.Fs.read_text("frame.png")? == "another writer"
+    }
+}

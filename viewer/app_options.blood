@@ -1,0 +1,147 @@
+namespace viewer
+
+pub const USAGE: str = """
+Usage: nd2-viewer [file.nd2 | file.czi] [options]
+  --coords N,N,...      Read zero-based coordinates in the file's axis order
+  --hide N,N,...        Hide the listed zero-based channel indices
+  --3d                  Open the entire Z stack
+  --mode NAME           Set 3D rendering to balanced, volume, or detail
+  --inspect             Print dimensions, axes and raw plane statistics as JSON
+  --headless-render PNG Save the viewer to a new .png file without opening a window
+  --frames N            Close after N frames
+  --help                Show this message
+"""
+
+pub struct Launch {
+    path: str = ""
+    coords: Vec<u64> = []
+    hide: Vec<u64> = []
+    inspect: bool = false
+    is_3d: bool = false
+    mode: RenderMode = .Balanced
+    screenshot: str = ""
+    frames: u64 = 0
+    help: bool = false
+}
+
+priv fn parse_indices(value: str) -> Vec<u64> fails { ReadError } {
+    let indices: Vec<u64> = []
+    for part in value.split(",") {
+        let n = std.num.parse_u64(part.trim()) catch {
+            _ => fail ReadError { message: "Expected comma-separated nonnegative integers, got '$value'." }
+        }
+        indices.push(n)
+    }
+    indices
+}
+
+pub fn parse_launch(args: Vec<str>) -> Launch fails { ReadError } {
+    let opts = Launch {}
+    let i = 0u64
+    let positional = false
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        // WindowHost also scans the raw process arguments, including names
+        // after '--'. A literal file named like a host option needs a './'.
+        if positional && (arg == "--headless-render" || arg == "--headless-daemon" || arg == "--frames") {
+            fail ReadError { message: "Use ./$arg to open a file with this reserved name." }
+        }
+        if positional || !arg.starts_with("-") {
+            if !opts.path.is_empty() { fail ReadError { message: "Only one file can be opened at a time." } }
+            opts.path = arg.clone()
+        } else if arg == "--" { positional = true }
+        else if arg == "--help" || arg == "-h" { opts.help = true }
+        else if arg == "--inspect" { opts.inspect = true }
+        else if arg == "--3d" { opts.is_3d = true }
+        else if arg.starts_with("-psn_") {}
+        else {
+            if i >= args.len() { fail ReadError { message: "Unknown option or missing value for $arg." } }
+            let value = args[i]
+            i += 1
+            match arg {
+                "--coords" => opts.coords = parse_indices(value)?
+                "--hide" => opts.hide = parse_indices(value)?
+                "--headless-render" => {
+                    let name = short_name(value)
+                    if !opts.screenshot.is_empty() || name.len() <= 4 || !std.text.ascii_lower_str(name).ends_with(".png") {
+                        fail ReadError { message: "Specify --headless-render once with a new .png file." }
+                    }
+                    opts.screenshot = value.clone()
+                }
+                "--frames" => {
+                    if opts.frames != 0 { fail ReadError { message: "Specify --frames only once." } }
+                    opts.frames = std.num.parse_u64(value) ?? 0
+                    if opts.frames == 0 || opts.frames > 100000 {
+                        fail ReadError { message: "Expected a frame count from 1 to 100000." }
+                    }
+                }
+                "--mode" => {
+                    opts.is_3d = true
+                    opts.mode = match value {
+                        "balanced" => .Balanced
+                        "volume" => .Volume
+                        "detail" => .Detail
+                        _ => fail ReadError { message: "Unknown 3D mode '$value'." }
+                    }
+                }
+                _ => fail ReadError { message: "Unknown option '$arg'." }
+            }
+        }
+    }
+    if !opts.screenshot.is_empty() && (opts.inspect || opts.screenshot == opts.path) {
+        fail ReadError { message: "Use --headless-render with a separate .png output and without --inspect." }
+    }
+    if !opts.help && opts.path.is_empty() &&
+        (opts.inspect || opts.is_3d || !opts.coords.is_empty() || !opts.hide.is_empty()) {
+        fail ReadError { message: "Please supply a path to an ND2 or CZI file." }
+    }
+    if !opts.screenshot.is_empty() && opts.frames == 0 { opts.frames = 2 }
+    opts
+}
+
+@derive(std.Json)
+priv struct PlaneReport {
+    width: u64
+    height: u64
+    bits: u64
+    encoding: str
+    storage_bits: u64
+    bounds: PlaneBounds
+    scene_bounds: PlaneBounds
+    pyramid_scale: u64
+    channels: Vec<ChannelInfo>
+    axes: Vec<Axis>
+    dx: f64
+    dy: f64
+    dz: f64
+    coords: Vec<u64>
+    min: f64
+    max: f64
+    sum: f64
+    samples: u64
+    finite_samples: u64
+}
+
+pub fn inspect_frame(doc: Document, coords: Vec<u64>, frame: Frame) -> str {
+    let lo = 0.0f64
+    let hi = 0.0f64
+    let sum = 0.0f64
+    let finite = 0u64
+    for i in 0..sample_count(frame) {
+        let value = sample_value(frame, i)
+        if !value.is_finite() { continue }
+        if finite == 0 || value < lo { lo = value }
+        if finite == 0 || value > hi { hi = value }
+        finite += 1
+        sum += value
+    }
+    std.json.encode(PlaneReport {
+        width: frame.width, height: frame.height, bits: doc.info.bits,
+        encoding: doc.info.encoding.clone(), storage_bits: doc.info.storage_bits, bounds: frame.bounds,
+        scene_bounds: frame.scene_bounds, pyramid_scale: doc.info.pyramid_scale,
+        channels: doc.info.channels.clone(), axes: doc.info.axes.clone(),
+        dx: doc.info.dx, dy: doc.info.dy, dz: doc.info.dz, coords: coords.clone(),
+        min: lo, max: hi, sum, samples: sample_count(frame), finite_samples: finite,
+    })
+}

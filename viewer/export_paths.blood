@@ -1,0 +1,68 @@
+namespace viewer
+
+// Metadata can contain path separators, control characters or very long text.
+// Use it only as a bounded component in the generated name.
+priv fn export_token(value: str, limit: u64) -> str {
+    let token = ""
+    let separator = false
+    for c in value.chars() {
+        if token.len() >= limit { break }
+        if (c < 128 && std.text.is_ascii_alnum(c.to_u8())) || c == '-' || c >= 160 {
+            if separator && !token.is_empty() { token.push("_") }
+            separator = false
+            std.text.push_scalar(mut token, c)
+        } else {
+            separator = true
+        }
+    }
+    move token
+}
+
+priv fn export_stem(source: str, info: Info, coords: Vec<u64>, roi: Roi, skip: u64) -> str {
+    let leaf = std.path.file_name(source.replace("\\", "/")) ?? "frame"
+    let stem = export_token(std.path.with_extension(leaf, "") ?? leaf, 72)
+    if stem.is_empty() { stem = "frame" }
+    for i in 0..std.num.min(info.axes.len(), coords.len()) {
+        if i == skip { continue }
+        let label = export_token(info.axes[i].name, 16)
+        let name = if label.is_empty() { "axis$i" } else { label.clone() }
+        stem.push("_$name${coords[i].saturating_add(1)}")
+    }
+    if roi.width > 0 && roi.height > 0 {
+        stem.push("_roi_x${roi.x}_y${roi.y}_w${roi.width}_h${roi.height}")
+    }
+    move stem
+}
+
+pub fn frame_name(source: str, info: Info, coords: Vec<u64>, roi: Roi, extension: str) -> str {
+    let stem = export_stem(source, info, coords, roi, std.u64.MAX)
+    "$stem.$extension"
+}
+
+pub fn movie_name(source: str, info: Info, coords: Vec<u64>, axis: u64, settings: MovieSettings) -> str {
+    let stem = export_stem(source, info, coords, settings.roi, axis)
+    "${stem}_movie_start${settings.start}_end${settings.end}_step${settings.step}.mp4"
+}
+
+pub fn tiff_paths(path: str, info: Info) -> Vec<str> {
+    let stem = std.path.with_extension(path, "") ?? path.clone()
+    let paths = Vec.with_capacity<str>(info.channels.len())
+    for i in 0..info.channels.len() {
+        let label = export_token(info.channels[i].name, 48)
+        let suffix = if label.is_empty() { "" } else { "_$label" }
+        paths.push("${stem}_C${i + 1}$suffix.tif")
+    }
+    move paths
+}
+
+pub fn validate_output(path: str, source: str) needs { std.sys.Fs } fails { ProcessingError } {
+    let .Some(output) = output_state(path)? else { return }
+    if source.is_empty() { return }
+    let same = try {
+        let original = std.sys.Fs.resolve(source)?
+        original == std.sys.Fs.resolve(path)? || (output.file_id().is_some() && std.sys.Fs.stat(original)?.file_id() == output.file_id())
+    } catch {
+        std.sys.IoError { kind, .. } => fail ProcessingError { message: "Cannot verify output $path. ${kind.message()}" }
+    }
+    if same { fail ProcessingError { message: "Choose a different path. The selected file is open in the viewer." } }
+}

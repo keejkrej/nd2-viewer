@@ -1,0 +1,189 @@
+namespace viewer
+
+priv fn contrast_ratio(a: u32, b: u32) -> f32 {
+    let x = luminance(a)
+    let y = luminance(b)
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
+}
+
+test "palette preserves legible text, fields, focus and controls across states" {
+    assert CANVAS == 0x000000
+    for bg in [HEADER_BG, TOOLBAR_BG, INSPECTOR_BG, STATUS_BG, WELCOME_BG, MODAL_BG, WELL_BG, FIELD_BG] {
+        assert contrast_ratio(INK, bg) >= 7.0
+        assert contrast_ratio(MUTED, bg) >= 4.5
+        assert contrast_ratio(DIM, bg) >= 4.5
+    }
+    for bg in [SURFACE, HOVER, PRESSED, SELECTED, SELECTED_HOVER] {
+        assert contrast_ratio(INK, bg) >= 4.5
+    }
+    for bg in [SURFACE, HOVER, PRESSED] {
+        assert contrast_ratio(MUTED, bg) >= 4.5
+    }
+    for bg in [PRIMARY, PRIMARY_HOVER, PRIMARY_PRESSED, DESTRUCTIVE, DESTRUCTIVE_HOVER, DESTRUCTIVE_PRESSED] {
+        assert contrast_ratio(ON_PRIMARY, bg) >= 4.5
+    }
+    for fg in [WARNING, DANGER, ACCENT] {
+        assert contrast_ratio(fg, MODAL_BG) >= 4.5
+        assert contrast_ratio(fg, INSPECTOR_BG) >= 4.5
+    }
+    for bg in [FIELD_BG, MODAL_BG, INSPECTOR_BG, TOOLBAR_BG] {
+        assert contrast_ratio(EDGE, bg) >= 3.0
+    }
+    for bg in [FIELD_BG, MODAL_BG, PRESSED, PRIMARY_PRESSED, DESTRUCTIVE_PRESSED] {
+        assert contrast_ratio(FOCUS, bg) >= 3.0
+    }
+    for rail in [TRACK, TRACK_FILL, SWITCH_ON, SWITCH_OFF] {
+        assert contrast_ratio(rail, INSPECTOR_BG) >= 3.0
+        assert contrast_ratio(THUMB_INK, rail) >= 3.0
+    }
+    assert contrast_ratio(PLOT_GATE, PLOT_BG) >= 3.0
+    assert contrast_ratio(PLOT_HANDLE, PLOT_BG) >= 3.0
+    // A saturated white source leaves the most light under each black backing.
+    let scale = luminance(OVERLAY_BG) * SCALE_ALPHA + (1.0 - SCALE_ALPHA)
+    let edge = luminance(OVERLAY_BG) * OVERLAY_ALPHA + (1.0 - OVERLAY_ALPHA)
+    assert (luminance(OVERLAY_INK) + 0.05) / (scale + 0.05) >= 4.5
+    assert (luminance(PLOT_GATE) + 0.05) / (edge + 0.05) >= 3.0
+    assert (luminance(ROI_STROKE) + 0.05) / (edge + 0.05) >= 3.0
+}
+
+@derive(Copy)
+priv struct ActionProbe { opens: u64 = 0 }
+
+impl ui.App<Msg> for ActionProbe {
+    fn draw(_s: ActionProbe, mut v: ui.View<Msg>) {
+        v.row("controls", ui.Box { align: .Center, gap: GAP_S }) { mut v =>
+            v.key(.Space, ui.Mods {}, .Play)
+            v.key(.Enter, ui.Mods {}, .ConfirmPath)
+            locked_choice(mut v, "fixed", "Full frame")
+            inactive_choice(mut v, "disabled", "ROI")
+            inactive_action(mut v, "blocked", "Continue…")
+            primary_icon(mut v, "open", ActionIcon { name: "folder", fallback: "+", title: "Open" }, .Open)
+            icon_action(mut v, "plus", ActionIcon { name: "plus", fallback: "+" }, .Zoom(1.2), INK)
+            live_toggle(mut v, "master", "All", .LiveAll, false, true)
+            live_check(mut v, "live", "Live", .LiveChannel(0), true)
+        }
+    }
+
+    fn on(mut s: ActionProbe, msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+        if msg is .Open { s.opens += 1 }
+    }
+}
+
+test "palette keeps locked choices inert and primary icon actions keyboard accessible" {
+    let s = ActionProbe {}
+    let w = ui.Scene.open<Msg>(64, 720.0, 80.0)
+    let shell = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step(s, mut shell, ui.OutlineText {})
+    let row = ui.key("controls")
+    assert w.control(row.child("fixed")).is_none()
+    assert w.control(row.child("disabled")).is_none()
+    assert w.control(row.child("blocked")).is_none()
+    let action = row.child("open").child("action")
+    assert w.a11y.speak(action) == "Open, button"
+    assert w.a11y.speak(row.child("plus").child("action")) == "Zoom in, button"
+    assert w.a11y.speak(row.child("master").child("action")) == "All, switch, mixed"
+    assert w.a11y.speak(row.child("live").child("action")) == "Live, switch, checked"
+    let .Some(r) = w.rect_of(action) else { assert false; return }
+    assert r.w >= 24.0 && r.h >= 24.0
+    w.input(mut s, .Move { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 })
+    assert w.hovered() == action
+    w.input(mut s, .Key { key: .Tab })
+    assert w.focus_visible() && w.focused() == action
+    w.input(mut s, .Key { key: .Enter })
+    w.input(mut s, .Key { key: .Space })
+    assert s.opens == 2
+}
+
+// Inspect the border quads sent to the renderer. Logical focus alone
+// cannot tell a pointer press tint from a visible keyboard ring.
+priv fn painted_border(shell: ui.Window, r: ui.Rect) -> Option<[f32; 4]> {
+    // Play draws its action above a backing plate with identical bounds.
+    let top: Option<[f32; 4]> = .None
+    for q in shell.core.fb.quads {
+        let box = std.simd.f32x4.to_array(q.rect)
+        if box[0] != r.x || box[1] != r.y || box[2] != r.w || box[3] != r.h { continue }
+        let edge = std.simd.f16x4.to_array(q.border)
+        let ink = std.simd.f16x4.to_array(q.second_ink)
+        if edge[0].to_f32() > 0.0 && ink[3].to_f32() > 0.0 {
+            top = .Some([ink[0].to_f32(), ink[1].to_f32(), ink[2].to_f32(), ink[3].to_f32()])
+        }
+    }
+    top
+}
+
+test "palette keeps the Open outline keyboard-only when switching between Tab and pointer" {
+    let s = state_fixture()
+    let w = ui.Scene.open<Msg>(512, s.window_w, s.window_h)
+    let shell = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    w.prefer(.Instant)
+    let _ = w.step(s, mut shell, text)
+    let header = ui.key("root").child("window").child("header")
+    let open = header.child("open").child("action")
+    let r = fixture_rect(w, open)
+    let ring = r.inset(-3.5) // Blood's 1.5 pt keyboard ring with a 2 pt gap.
+    let x = r.x + r.w / 2.0
+    let y = r.y + r.h / 2.0
+    w.input(mut s, .Move { x, y })
+    for _ in 0..2u64 {
+        w.input(mut s, .Down { x, y })
+        let _ = w.step(s, mut shell, text)
+        assert w.pressed() == open && !w.focus_visible()
+        assert painted_border(shell, r).is_none() && painted_border(shell, ring).is_none()
+        w.input(mut s, .Up { x, y })
+        let _ = w.step(s, mut shell, text)
+        assert s.open_picker && w.focused() == open && w.a11y.focus == open
+        assert !w.focus_visible() && painted_border(shell, r).is_none() && painted_border(shell, ring).is_none()
+        provide { ui.desktop.Host.Memory } {
+            ui.desktop.MemoryDesktopCtrl.push_open_reply(.None)
+            pick_document(mut s)
+        }
+        w.input(mut s, .Cancel)
+        w.invalidate()
+        let _ = w.step(s, mut shell, text)
+        assert !s.open_picker && !w.focus_visible() && painted_border(shell, ring).is_none()
+        w.input(mut s, .Key { key: .Tab })
+        let _ = w.step(s, mut shell, text)
+        assert w.focused() == header.child("details").child("action")
+        w.input(mut s, .Key { key: .Tab, mods: ui.Mods { shift: true } })
+        let _ = w.step(s, mut shell, text)
+        assert w.focused() == open && w.focus_visible() && painted_border(shell, ring).is_some()
+    }
+}
+
+test "palette uses normal hover edges for pointer presses on controls throughout the viewer" {
+    let s = state_fixture()
+    let w = ui.Scene.open<Msg>(512, s.window_w, s.window_h)
+    let shell = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    w.prefer(.Instant)
+    let _ = w.step(s, mut shell, text)
+    let window = ui.key("root").child("window")
+    let stage = window.child("workspace").child("viewer")
+    let channel = window.child("workspace").child("sidebar").child("channels").child("channel-0")
+    for id in [
+        window.child("header").child("export").child("action"),
+        stage.child("toolbar").child("dimensions").child("2d"),
+        stage.child("transport").child("player").child("play").child("action"),
+        stage.child("transport").child("rate").child("speed"),
+        channel.child("line").child("swatch").child("action"),
+        channel.child("contrast").child("live").child("action"),
+        channel.child("histogram").child("action"),
+    ] {
+        let r = fixture_rect(w, id)
+        let x = r.x + r.w / 2.0
+        let y = r.y + r.h / 2.0
+        w.input(mut s, .Move { x, y })
+        let _ = w.step(s, mut shell, text)
+        let hover = painted_border(shell, r)
+        w.input(mut s, .Focus { id })
+        let _ = w.step(s, mut shell, text)
+        assert w.focus_visible() && painted_border(shell, r.inset(-3.5)).is_some()
+        w.input(mut s, .Down { x, y })
+        let _ = w.step(s, mut shell, text)
+        assert w.pressed() == id && !w.focus_visible()
+        assert painted_border(shell, r) == hover && painted_border(shell, r.inset(-3.5)).is_none()
+        w.input(mut s, .Cancel)
+    }
+}

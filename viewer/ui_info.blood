@@ -1,0 +1,259 @@
+namespace viewer
+
+priv const INFO_PAGE_SIZE: u64 = 80
+priv const INFO_RUN_BYTES: u64 = 95
+
+@derive(Copy)
+struct InfoFragment {
+    row: u64
+    begin: u64
+    end: u64
+}
+
+priv fn read_time(object: std.json.Cursor) -> Option<f64> {
+    for key in ["relativeTimeMs", "relativeTimeMS", "relativeTimeMsec", "relativeTimeMSec", "timeMs",
+                "timeMS", "timeMsec", "timeMSec", "t_ms", "dTimeMSec"] {
+        if (try object.field(key)) is .Ok(field) {
+            if (try field.as_f64()) is .Ok(ms) {
+                if ms.is_finite() { return .Some(ms) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn channel_time(channel: std.json.Cursor) -> Option<f64> {
+    if read_time(channel) is .Some(ms) { return .Some(ms) }
+    if (try channel.field("time")) is .Ok(time) { return read_time(time) }
+    .None
+}
+
+priv fn relative_time(metadata: str) -> Option<f64> {
+    let root = std.json.Cursor.new(metadata)
+    for name in ["channels", "channel"] {
+        if (try root.field(name)) is .Ok(list) {
+            let first = list.index(0) ?? list
+            if channel_time(first) is .Some(value) { return .Some(value) }
+        }
+    }
+    let first = root.index(0) ?? root
+    channel_time(first)
+}
+
+priv fn padded(n: u64, width: u64) -> str {
+    let text = "$n"
+    let out = ""
+    while out.len() + text.len() < width { out.push("0") }
+    out.push(text)
+    move out
+}
+
+pub fn elapsed_label(metadata: str) -> str {
+    let .Some(value) = relative_time(metadata) else { return "" }
+    if value > 3.6e12 { return "" }
+    let ms = value.max(0.0).round().to_u64()
+    let hours = padded(ms / 3600000, 2)
+    let minutes = padded(ms / 60000 % 60, 2)
+    let seconds = padded(ms / 1000 % 60, 2)
+    let fraction = padded(ms % 1000, 3)
+    "$hours:$minutes:$seconds.$fraction"
+}
+
+pub fn clear_info(mut s: State) {
+    s.info_lines = []
+    s.info_rows = []
+    s.info_fragments = []
+    s.info_search = ""
+    s.info_page = 0
+}
+
+pub fn filter_info(mut s: State, text: str) {
+    s.info_page = 0
+    s.info_search = text.clone()
+    s.info_rows = []
+    s.info_fragments = []
+    let needle = std.text.ascii_lower_str(text.trim())
+    for i in 0..s.info_lines.len() {
+        let line = s.info_lines[i]
+        let hit = if needle.is_empty() { 0u64 } else { std.text.ascii_lower_str(line).find(needle) ?? std.u64.MAX }
+        if hit == std.u64.MAX { continue }
+        s.info_rows.push(i)
+        // Match the complete value first. Only the display runs are bounded.
+        // Keep a short matching term intact when it crosses a wrap boundary.
+        let begin = 0u64
+        loop {
+            let end = line.floor_char_boundary(std.num.min(line.len(), begin + INFO_RUN_BYTES))
+            if begin < hit && hit < end && hit + needle.len() > end { end = hit }
+            s.info_fragments.push(InfoFragment { row: i, begin, end })
+            if end == line.len() { break }
+            begin = end
+        }
+    }
+}
+
+pub fn turn_info_page(mut s: State, next: bool) {
+    if next && (s.info_page + 1) * INFO_PAGE_SIZE < s.info_fragments.len() { s.info_page += 1 }
+    if !next && s.info_page > 0 { s.info_page -= 1 }
+}
+
+// Number formatted lines before searching. For compact XML, separate
+// adjacent tags so one matching element doesn't return the whole document.
+priv fn metadata_lines(raw: str) -> Vec<str> {
+    let rows: Vec<str> = []
+    for section in raw.split("\n\n") {
+        let data = section.trim()
+        if data.is_empty() { continue }
+        if !rows.is_empty() { rows.push("") }
+        let formatted = if data.starts_with("{") || data.starts_with("[") {
+            std.json.format_pretty(data) ?? data.clone()
+        } else { data.clone() }
+        for line in formatted.lines() {
+            let begin = 0u64
+            if line.len() > INFO_RUN_BYTES && line.trim().starts_with("<") {
+                while (try line.find_from("><", begin)) is .Ok(at) {
+                    rows.push(line[begin..(at + 1)].clone())
+                    begin = at + 1
+                }
+            }
+            rows.push(line[begin..line.len()].clone())
+        }
+    }
+    move rows
+}
+
+pub fn show_info(mut s: State, frame: bool) {
+    clear_info(mut s)
+    s.playing = false
+    s.dialog = .Info
+    s.frame_info = frame
+    s.info_lines = if frame { metadata_lines(s.metadata) } else { metadata_lines(s.doc.info.metadata) }
+    filter_info(mut s, "")
+}
+
+priv fn info_header(s: State, mut v: ui.View<Msg>) {
+    let info = s.doc.info
+    v.col("header", ui.Box { gap: GAP_XS }) { mut v =>
+        v.row("title", ui.Box { align: .Center, gap: GAP_S }) { mut v =>
+            let full = short_name(s.path)
+            let title = document_title(mut v, full, 608.0, TYPE_TITLE)
+            label(mut v, "file", title, TYPE_TITLE, INK, true)
+            v.describe(0, full)
+            v.space()
+            icon_action(mut v, "reload", ActionIcon { name: "arrow.clockwise", fallback: "↻", title: "Reload frame" },
+                        .Reload, MUTED, !s.busy)
+        }
+        v.row("summary", ui.Box { gap: GAP_L, align: .Center }) { mut v =>
+            let count = info.channels.len()
+            let channels = if count == 1 { "1 channel" } else { "$count channels" }
+            label(mut v, "dimensions", "${info.width} × ${info.height} px", TYPE_BODY, MUTED, false)
+            label(mut v, "precision", "${info.bits}-bit ${info.encoding}", TYPE_BODY, MUTED, false)
+            label(mut v, "channels", channels, TYPE_BODY, MUTED, false)
+            if info.pyramid_scale > 1 {
+                label(mut v, "reduction", "${info.pyramid_scale}× downsampled", TYPE_BODY, WARNING, false)
+            }
+            v.space()
+            let coords: Vec<str> = []
+            for i in 0..s.coords.len() {
+                let axis = info.axes[i]
+                let name = if i == s.time_axis { "Time" } else { axis.name.clone() }
+                coords.push("$name ${s.coords[i]} / ${axis.size.saturating_sub(1)}")
+            }
+            if !coords.is_empty() {
+                let full = std.text.join(coords, "     ")
+                let text = fit_title(mut v, full, if info.pyramid_scale > 1 { 210.0 } else { 300.0 }, TYPE_BODY, true)
+                label(mut v, "coordinates", text, TYPE_BODY, MUTED, true)
+                v.describe(0, full)
+            }
+        }
+    }
+}
+
+priv fn info_content(s: State, mut v: ui.View<Msg>, first: u64, end: u64) {
+    let pane = v.style(ui.Style { bg: .Some(rgb(WELL_BG)), radius: R_CONTROL })
+    let font = ui.Font.sized(TYPE_NOTE, ui.FACE_MONO)
+    let number = v.style(ui.Style {
+        font, color: .Some(rgb(DIM)), text_align: .Some(.Right),
+        pad: ui.Insets { left: 0.0, right: GAP_L, top: 0.0, bottom: 0.0 },
+    })
+    let data = v.style(ui.Style { font, color: .Some(rgb(INK)) })
+    let muted = v.style(ui.Style { font, color: .Some(rgb(MUTED)) })
+    let heading = type_style(mut v, TYPE_BODY, INK, true)
+    let height = (s.window_h - 302.0).clamp(180.0, 516.0)
+    let key = "rows-${s.frame_info}-${s.info_page}-${s.info_search}"
+    v.scroll(key, ui.Box { h: .Fixed(height), gap: GAP_XS, pad: ui.Insets.all(GAP_M), style: pane }) { mut v =>
+        if end == 0 {
+            let message = if s.info_lines.is_empty() { "No metadata available." } else { "No matching metadata." }
+            label(mut v, "empty", message, TYPE_BODY, MUTED, false)
+        }
+        for i in first..end {
+            let fragment = s.info_fragments[i]
+            let index = fragment.row
+            let line = s.info_lines[index]
+            let text = line[fragment.begin..fragment.end]
+            let header = fragment.begin == 0 && (index == 0 || s.info_lines[index - 1].is_empty()) && index + 1 < s.info_lines.len()
+                         && (s.info_lines[index + 1] == "{" || s.info_lines[index + 1] == "[")
+            v.row("row-$index-${fragment.begin}", ui.Box {}) { mut v =>
+                let position = if fragment.begin == 0 || i == first { "${index + 1}" } else { "" }
+                v.text_box("number", position, .Fixed(56.0), .Hug, number)
+                v.decorative()
+                // Leave XML, wrapped rows and ambiguous strings untouched.
+                let quote = text.find("\": ") ?? std.u64.MAX
+                if fragment.begin == 0 && quote < 64 && text.trim().starts_with("\"") {
+                    let cut = quote + 2
+                    let group = text.ends_with("{") || text.ends_with("[")
+                    v.text("key", text[0..cut], if group { data } else { muted })
+                    v.text_box("value", text[cut..text.len()], .Fill, .Hug, if group { muted } else { data })
+                } else {
+                    let style = if header { heading } else if text.trim().len() < 3 { muted } else { data }
+                    v.text_box("text", text, .Fill, .Hug, style)
+                }
+            }
+        }
+    }
+}
+
+pub fn info_panel(s: State, mut v: ui.View<Msg>) {
+    let first = s.info_page * INFO_PAGE_SIZE
+    let total = s.info_rows.len()
+    let runs = s.info_fragments.len()
+    let end = std.num.min(first + INFO_PAGE_SIZE, runs)
+    v.col("information", ui.Box { w: .Fixed(820.0), gap: GAP_L, pad: ui.Insets.all(INSET), style: panel_style(mut v) }) { mut v =>
+        v.describe_dialog()
+        info_header(s, mut v)
+        line(mut v, "rule")
+        v.row("tabs", ui.Box { align: .Center, gap: GAP_S }) { mut v =>
+            v.row("scope", segments(mut v)) { mut v =>
+                choice(mut v, "file", "File metadata", .InfoTab(false), !s.frame_info)
+                choice(mut v, "frame", "Frame metadata", .InfoTab(true), s.frame_info)
+            }
+            v.space()
+            v.row("search", ui.Box { w: .Fixed(272.0), gap: GAP_S, align: .Center }) { mut v =>
+                symbol(mut v, "icon", "magnifyingglass", "⌕", TYPE_BODY, MUTED)
+                v.decorative()
+                v.field("filter", "Search metadata", s.info_search, field_spec(mut v, .Fill)) { move text =>
+                    .InfoSearch(move text)
+                }
+                if !s.info_search.is_empty() { small_action(mut v, "clear", "Clear", .InfoSearch("")) }
+            }
+        }
+        info_content(s, mut v, first, end)
+        v.row("footer", ui.Box { align: .Center, gap: GAP_S }) { mut v =>
+            let units = if s.info_search.trim().is_empty() {
+                if total == 1 { "line" } else { "lines" }
+            } else if total == 1 { "match" } else { "matches" }
+            let count = "$total $units"
+            if runs > INFO_PAGE_SIZE {
+                count.push("    Page ${s.info_page + 1} of ${1 + (runs - 1) / INFO_PAGE_SIZE}")
+            }
+            label(mut v, "range", count, TYPE_BODY, MUTED, false)
+            if runs > INFO_PAGE_SIZE {
+                icon_action(mut v, "previous", ActionIcon { name: "chevron.left", fallback: "‹", title: "Previous" },
+                            .InfoPage(false), INK, first > 0, false, true)
+                icon_action(mut v, "next", ActionIcon { name: "chevron.right", fallback: "›", title: "Next" },
+                            .InfoPage(true), INK, end < runs, false, true)
+            }
+            v.space()
+            action(mut v, "done", "Done", .Dismiss, true)
+        }
+    }
+}

@@ -1,0 +1,69 @@
+namespace viewer
+
+test "export names use fixed non-time positions, crop bounds and an inclusive movie range" {
+    let info = Info {
+        axes: [Axis { name: "XY" }, Axis { name: "Time" }, Axis { name: "Z" }]
+        channels: [ChannelInfo { name: "../Cy5/Red" }, ChannelInfo {}]
+    }
+    let coords: Vec<u64> = [2, 6, 3]
+    let settings = MovieSettings { start: 1, end: 8, step: 3, roi: Roi { x: 3, y: 2, width: 99, height: 77 } }
+    assert movie_count(settings) == 3
+    assert movie_count(MovieSettings { step: 0 }) == 0
+    assert movie_count(MovieSettings { start: 1, end: 0 }) == 0
+    assert movie_name("/work/scan.nd2", info, coords, 1, settings) == "scan_XY3_Z4_roi_x3_y2_w99_h77_movie_start1_end8_step3.mp4"
+    assert frame_name(r"C:\work\scan.czi", info, coords, Roi {}, "png") == "scan_XY3_Time7_Z4.png"
+    assert tiff_paths("out/frame.png", info) == ["out/frame_C1_Cy5_Red.tif", "out/frame_C2.tif"]
+}
+
+test "optional FFmpeg integration preserves existing movies, closes pipes and records substitutions" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("ND2_TEST_FFMPEG") != .Some("1") { return }
+        let encoder = MovieEncoder.empty()
+        defer close_encoder(move encoder)
+        let directory = std.r#test.TempDir.with_prefix("nd2-export-")?
+        defer std.r#test.TempDir.close_quiet(move directory)
+        let path = std.path.join(directory.path(), "original.mp4")
+        std.sys.write_text(path, "original")?
+        assert (try validate_output(path, path)).is_err()
+        let settings = MovieSettings { end: 3 }
+        start_movie(mut encoder, path, settings, 64, 48)?
+        abort_movie(mut encoder)
+        assert std.sys.Fs.read_text(path)? == "original"
+        start_movie(mut encoder, path, settings, 64, 48)?
+        assert (try finish_movie(mut encoder, [])).is_err()
+        assert std.sys.Fs.read_text(path)? == "original"
+        assert std.sys.Fs.list(directory.path())?.len() == 1
+        let crop = MovieSettings { end: 4, step: 2, fps: 9.0, roi: Roi { x: 1, y: 3, width: 35, height: 37 } }
+        start_movie(mut encoder, path, crop, 64, 48)?
+        for i in 0..movie_count(crop) {
+            let rgba = Vec.filled<u8>(64 * 48 * 4, (i * 80).to_u8())
+            push_movie(mut encoder, rgba)?
+        }
+        let report = finish_movie(mut encoder, ["Time=0, Z=3 unreadable"])?
+        assert report == std.path.join(directory.path(), "original.warnings.txt")
+        assert std.sys.Fs.read_text(report)?.contains("Time=0, Z=3 unreadable")
+        let bytes = std.sys.Fs.read(path)?
+        let old_report = std.sys.Fs.read_text(report)?
+        let clean = MovieSettings {}
+        let frame = Vec.filled<u8>(64 * 48 * 4, 255)
+        start_movie(mut encoder, path, clean, 64, 48)?
+        push_movie(mut encoder, frame)?
+        abort_movie(mut encoder)
+        assert std.sys.Fs.read(path)? == bytes && std.sys.Fs.read_text(report)? == old_report
+        start_movie(mut encoder, path, clean, 64, 48)?
+        assert (try finish_movie(mut encoder, [])).is_err()
+        assert std.sys.Fs.read(path)? == bytes && std.sys.Fs.read_text(report)? == old_report
+        start_movie(mut encoder, path, clean, 64, 48)?
+        push_movie(mut encoder, frame)?
+        std.sys.write_text(report, "updated elsewhere")?
+        assert (try finish_movie(mut encoder, [])).is_err()
+        assert std.sys.Fs.read(path)? == bytes && std.sys.Fs.read_text(report)? == "updated elsewhere"
+        start_movie(mut encoder, path, clean, 64, 48)?
+        push_movie(mut encoder, frame)?
+        assert finish_movie(mut encoder, [])? == ""
+        assert !std.sys.Fs.exists(report)?
+        assert std.sys.Fs.read(path)? != bytes
+        assert std.sys.Fs.list(directory.path())?.len() == 1
+        assert bytes.len() > 8 && std.text.from_utf8_slice(bytes.view_of()[4..8])? == "ftyp"
+    }
+}

@@ -1,7 +1,6 @@
 /build-*/
-/vcpkg/
-/vcpkg-tmp/
-/vcpkg_installed/
+/.blood/
+/viewer.exe
 /out/
 /dist/
 /.idea/

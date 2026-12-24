@@ -1,0 +1,94 @@
+namespace viewer
+
+// The image, its overlays and the channel plots keep their own
+// colors when the surrounding window changes.
+pub const HEADER_BG: u32 = 0x17181a
+pub const TOOLBAR_BG: u32 = 0x202124
+pub const INSPECTOR_BG: u32 = 0x1e1f22
+pub const STATUS_BG: u32 = 0x17181a
+pub const WELCOME_BG: u32 = 0x141517
+pub const MODAL_BG: u32 = 0x232426
+pub const SCRIM_ALPHA: f32 = 0.58
+pub const WELL_BG: u32 = 0x17181b
+pub const FIELD_BG: u32 = 0x121315
+
+// Paint stable geometry for all input states, including keyboard focus.
+pub const SURFACE: u32 = 0x303135
+pub const HOVER: u32 = 0x393a40
+pub const PRESSED: u32 = 0x27282c
+pub const DIVIDER: u32 = 0x38393e
+pub const OUTLINE: u32 = 0x4b4c52
+pub const EDGE: u32 = 0x73757d
+pub const SELECTED: u32 = 0x424349
+pub const SELECTED_HOVER: u32 = 0x4c4d55
+pub const INK: u32 = 0xf7f8fa
+pub const MUTED: u32 = 0xb2b4bc
+pub const DIM: u32 = 0x92949d
+
+// Blue paint and blue ink have separate contrast requirements. Segmented
+// choices stay neutral so a selected view never looks like the primary action.
+pub const PRIMARY: u32 = 0x1969de
+pub const PRIMARY_HOVER: u32 = 0x2870e1
+pub const PRIMARY_PRESSED: u32 = 0x174fa9
+pub const ON_PRIMARY: u32 = 0xffffff
+pub const ACCENT: u32 = 0x97c1ff
+pub const FOCUS: u32 = 0x90bfff
+pub const TRACK: u32 = 0x72747c
+pub const TRACK_FILL: u32 = 0x5791f2
+pub const THUMB_INK: u32 = 0xffffff
+pub const SWITCH_ON: u32 = 0x236de1
+pub const SWITCH_OFF: u32 = 0x6c6e76
+pub const WARNING: u32 = 0xffc57f
+pub const DANGER: u32 = 0xff9997
+pub const DESTRUCTIVE: u32 = 0xc83b43
+pub const DESTRUCTIVE_HOVER: u32 = 0xcd444b
+pub const DESTRUCTIVE_PRESSED: u32 = 0x982830
+
+// Only the trace and swatch take the channel's actual spectral tint.
+pub const PLOT_BG: u32 = 0x111214
+pub const PLOT_GRID: u32 = 0x303136
+pub const PLOT_GATE: u32 = 0xa7a9af
+pub const PLOT_HANDLE: u32 = 0xffffff
+pub const PLOT_FILL_ALPHA: f32 = 0.23
+pub const SWATCH_EDGE: u32 = 0x8c8e96
+pub const CANVAS: u32 = 0x000000
+pub const OVERLAY_BG: u32 = 0x000000
+pub const OVERLAY_INK: u32 = 0xffffff
+pub const OVERLAY_ALPHA: f32 = 0.91
+pub const SCALE_ALPHA: f32 = 0.86
+pub const ROI_STROKE: u32 = 0x97c1ff
+pub const ROI_FILL_ALPHA: f32 = 0.06
+
+// Optical sections in the application mark (assets/nd2-viewer.svg).
+pub const MARK_NEAR: u32 = 0xbad7ff
+pub const MARK_MIDDLE: u32 = 0x7eb3ff
+pub const MARK_FAR: u32 = 0x427fe9
+pub const MARK_FOCUS: u32 = 0xf0f5ff
+
+// Points. Keep controls on the same scale at any display density.
+pub const TYPE_NOTE: f32 = 12.0
+pub const TYPE_BODY: f32 = 13.0
+pub const TYPE_SECTION: f32 = 15.0
+pub const TYPE_TITLE: f32 = 18.0
+pub const TYPE_WELCOME: f32 = 24.0
+pub const GAP_XS: f32 = 4.0
+pub const GAP_S: f32 = 8.0
+pub const GAP_M: f32 = 12.0
+pub const GAP_L: f32 = 16.0
+pub const GAP_XL: f32 = 20.0
+pub const INSET: f32 = 24.0
+pub const R_CONTROL: f32 = 6.0
+pub const R_PANEL: f32 = 12.0
+pub const H_ACTION: f32 = 32.0
+pub const H_CONTROL: f32 = 30.0
+pub const H_SEGMENT: f32 = 26.0
+pub const THUMB: f32 = 12.0
+
+pub fn rgba(hex: u32, alpha: f32) -> ui.Color { ui.Color.from_rgb(hex, alpha) }
+pub fn rgb(hex: u32) -> ui.Color { rgba(hex, 1.0) }
+
+// ui.Color stores linear sRGB, so these coefficients apply directly.
+pub fn luminance(hex: u32) -> f32 {
+    let c = rgb(hex)
+    0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
+}

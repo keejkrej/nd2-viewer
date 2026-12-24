@@ -1,0 +1,43 @@
+namespace viewer
+
+pub fn bounded_roi(width: u64, height: u64, roi: Roi) -> Roi fails { ProcessingError } {
+    if width == 0 || height == 0 {
+        fail ProcessingError { message: "No image is loaded." }
+    }
+    if roi == (Roi {}) { return Roi { width, height } }
+    if roi.x >= width || roi.y >= height || roi.width == 0 || roi.height == 0 {
+        fail ProcessingError { message: "The selected region is outside the image." }
+    }
+    Roi {
+        x: roi.x, y: roi.y,
+        width: std.num.min(roi.width, width - roi.x),
+        height: std.num.min(roi.height, height - roi.y)
+    }
+}
+
+priv fn validate_pixels(width: u64, height: u64, channels: u64, samples: u64) fails { ProcessingError } {
+    if samples == 0 || channels == 0 || width == 0 || height == 0 ||
+        samples % channels != 0 || samples / channels % width != 0 ||
+        samples / channels / width != height {
+        fail ProcessingError { message: "The image buffer does not match its dimensions." }
+    }
+}
+
+priv fn channel_roi(frame: Frame, channel: u64, roi: Roi) -> Roi fails { ProcessingError } {
+    validate_pixels(frame.width, frame.height, frame.channels, sample_count(frame))?
+    if channel >= frame.channels {
+        fail ProcessingError { message: "The selected channel is unavailable." }
+    }
+    bounded_roi(frame.width, frame.height, roi)?
+}
+
+priv fn crop_rgba(rgba: Vec<u8>, width: u64, height: u64, roi: Roi) -> Vec<u8> fails { ProcessingError } {
+    validate_pixels(width, height, 4, rgba.len())?
+    let r = bounded_roi(width, height, roi)?
+    let bytes = std.bytes.Bytes.with_capacity(r.width * r.height * 4)
+    for y in r.y..(r.y + r.height) {
+        let start = (y * width + r.x) * 4
+        bytes.push_bytes(rgba.view_of()[start..(start + r.width * 4)])
+    }
+    std.bytes.Bytes.into_vec(move bytes)
+}

@@ -1,0 +1,13 @@
+namespace viewer
+
+// Only movie export tolerates a failed frame. read_frame includes the attempted
+// loop coordinates in the error, so each replacement is traceable in the report.
+pub fn read_movie_frame(doc: Document, coords: Vec<u64>, mut warnings: Vec<str>) -> Frame
+    needs { Reader } fails { ReadError } {
+    read_frame(doc, coords) catch {
+        ReadError { message } => {
+            warnings.push("Substituted black frame — $message")
+            black_frame(doc.info)?
+        }
+    }
+}

@@ -1,0 +1,106 @@
+namespace viewer
+
+// Nikon uses a Windows COLORREF, with red in the low byte. The renderer
+// and libCZI use 0xRRGGBB.
+priv fn color_ref(word: u64) -> u32 {
+    (((word & 255) << 16) | (word & 0xff00) | ((word >> 16) & 255)).to_u32()
+}
+
+priv fn color_component(c: std.json.Cursor) -> u32 fails { std.json.Bad } {
+    std.num.min(255u64, c.as_u64()?).to_u32()
+}
+
+priv fn nikon_color(c: std.json.Cursor, fallback: u32) -> u32 fails { std.json.Bad } {
+    if (try c.as_u64()) is .Ok(word) { return color_ref(word) }
+    if (try c.as_str()) is .Ok(value) {
+        if value.len() == 7 && value.starts_with("#") {
+            return (std.num.parse_u64_radix(value[1..7], 16) ?? fallback.to_u64()).to_u32()
+        }
+        if value.starts_with("0x") {
+            if (try std.num.parse_u64_radix(value[2..value.len()], 16)).ok() is .Some(word) { return color_ref(word) }
+        }
+        if (try std.num.parse_u64(value)).ok() is .Some(word) { return color_ref(word) }
+        return fallback
+    }
+    if (try c.index(0)) is .Ok(red) {
+        return (color_component(red)? << 16) | (color_component(c.index(1)?)? << 8) | color_component(c.index(2)?)?
+    }
+    (color_component(c.field("r")?)? << 16) |
+        (color_component(c.field("g")?)? << 8) | color_component(c.field("b")?)?
+}
+
+priv fn nikon_spacing(volume: std.json.Cursor, i: u64) -> f64 fails { std.json.Bad } {
+    let calibrated = volume.field("axesCalibrated") ?? std.json.Cursor.new("[]")
+    let enabled = calibrated.index(i) ?? std.json.Cursor.new("true")
+    if !(enabled.as_bool() ?? true) { return 0.0 }
+    let units = volume.field("axesInterpretation") ?? std.json.Cursor.new("[]")
+    let unit = units.index(i) ?? std.json.Cursor.new("null")
+    if (unit.as_str() ?? "distance") != "distance" {
+        return 0.0
+    }
+    let value = volume.field("axesCalibration")?.index(i)?.as_f64()?
+    if value.is_finite() && value > 0.0 { value } else { 0.0 }
+}
+
+priv fn nikon_channels(mut info: Info, metadata: str, count: u64) {
+    let root = std.json.Cursor.new(metadata)
+    let list = root.field("channels") ?? std.json.Cursor.new("[]")
+    let first = list.index(0) ?? std.json.Cursor.new("{}")
+    let volume = first.field("volume") ?? std.json.Cursor.new("{}")
+    info.dx = nikon_spacing(volume, 0) ?? 0.0
+    info.dy = nikon_spacing(volume, 1) ?? 0.0
+    info.dz = nikon_spacing(volume, 2) ?? 0.0
+    // Each frame can include multiple components per optical channel (RGB).
+    // Keep the output count equal to the SDK's interleaved component count.
+    let rgb_plane = count % 3 == 0 && (volume.u64_or("componentCount", 0) ?? 0) == 3
+    for i in 0..count {
+        let channel = reader_channel(i)
+        let source = if rgb_plane { i / 3 } else { i }
+        let item = list.index(source) ?? std.json.Cursor.new("{}")
+        if (try item.field("channel")) is .Ok(c) {
+            let name = c.str_or("name", "") ?? ""
+            if !name.is_empty() { channel.name = move name }
+            if (try c.field("colorRGB")) is .Ok(color) {
+                channel.color = nikon_color(color, channel.color) ?? channel.color
+            }
+        }
+        if rgb_plane {
+            let colors: Vec<u32> = [0xff0000, 0x00ff00, 0x0000ff]
+            let names: Vec<str> = ["Red", "Green", "Blue"]
+            channel.name = "${channel.name} ${names[i % 3]}"
+            channel.color = colors[i % 3]
+        }
+        info.channels.push(move channel)
+    }
+}
+
+priv struct NikonSections {
+    attrs: str
+    metadata: str = ""
+    experiment: str = ""
+    text: str = ""
+}
+
+priv fn nikon_info(sections: NikonSections) -> Info fails { ReadError } {
+    let a = std.json.Cursor.new(sections.attrs)
+    let width = a.u64_or("widthPx", 0) ?? 0
+    let height = a.u64_or("heightPx", 0) ?? 0
+    let count = a.u64_or("componentCount", 0) ?? 0
+    let mem = a.u64_or("bitsPerComponentInMemory", 0) ?? 0
+    let significant = a.u64_or("bitsPerComponentSignificant", mem) ?? mem
+    let bits = if significant == 0 || significant > mem { mem } else { significant }
+    let encoding = a.str_or("pixelDataType", "unsigned") ?? "unsigned"
+    if count == 0 || count > 65535 || width == 0 || height == 0 {
+        fail ReadError { message: "Missing or invalid Nikon image dimensions." }
+    }
+    if !(mem == 8 || (mem > 8 && mem <= 16) || mem == 32) ||
+        !(encoding == "unsigned" || (encoding == "float" && mem == 32)) {
+        fail ReadError { message: "Unsupported Nikon sample format ($mem-bit $encoding)." }
+    }
+    let info = Info {
+        width, height, bits, encoding, storage_bits: mem,
+        metadata: "Attributes\n${sections.attrs}\n\nExperiment\n${sections.experiment}\n\nText info\n${sections.text}\n\nDocument metadata\n${sections.metadata}",
+    }
+    nikon_channels(mut info, sections.metadata, count)
+    move info
+}

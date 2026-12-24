@@ -1,0 +1,153 @@
+namespace viewer
+
+@derive(Copy, Eq)
+pub enum ToolPage { Png, Tiff, Bundle, Movie }
+
+@derive(Copy, Eq)
+pub enum ToolField { Start, End, Step, Fps, Path }
+
+pub enum ToolMsg {
+    Export
+    Cancel
+    Page(ToolPage)
+    Edit(ToolField, str)
+    Region(bool)
+    Continue
+    Back
+}
+
+@derive(Copy, Eq)
+enum ToolTask { Idle, Choose, Save, Movie, Abort }
+
+@derive(Copy, Eq)
+enum Destination { Setup, Manual, Confirm }
+
+pub struct Tools {
+    pub active: bool = false
+    pub movie_active: bool = false
+    page: ToolPage = .Bundle
+    task: ToolTask = .Idle
+    crop: bool = false
+    error: str = ""
+
+    destination: Destination = .Setup
+    path: str = ""
+    conflicts: Vec<str> = []
+    start: str = "0"
+    end: str = "0"
+    step: str = "1"
+    fps: str = "10"
+    estimated_bytes_per_pixel: f64 = 0.0
+    movie: MovieSettings = MovieSettings {}
+    encoded: u64 = 0
+    warnings: Vec<str> = []
+    original_time: u64 = 0
+    original_elapsed: str = ""
+    original_width: u64 = 0
+    original_height: u64 = 0
+    original_pixels: Vec<u8> = []
+}
+
+pub fn tool_pending(t: Tools) -> bool {
+    t.active && t.task != .Idle
+}
+
+fn has_region(s: State) -> bool {
+    let r = s.roi
+    !s.is_3d && r.width > 0 && r.height > 0 &&
+        r.x < s.pixel_width && r.width <= s.pixel_width - r.x &&
+        r.y < s.pixel_height && r.height <= s.pixel_height - r.y
+}
+
+fn tool_region(s: State) -> Roi {
+    if s.tools.crop && has_region(s) { s.roi } else { Roi {} }
+}
+
+fn time_count(s: State) -> u64 {
+    if s.time_axis >= s.doc.info.axes.len() || s.time_axis >= s.coords.len() { return 0 }
+    s.doc.info.axes[s.time_axis].size
+}
+
+fn tools_open(mut s: State) {
+    if s.busy || s.tools.active || s.doc.info.channels.is_empty() || s.pixels.is_empty() { return }
+    s.playing = false
+    if s.is_3d && s.interactive {
+        s.refine_at = 0
+        redraw_image(mut s)
+    }
+    s.notice = ""
+    s.error = ""
+    let count = time_count(s)
+    let end = if count > 0 { count - 1 } else { 0 }
+    s.edit_axis = std.u64.MAX
+    s.pending_axis = std.u64.MAX
+    s.tools = Tools {
+        active: true, page: if s.is_3d { .Png } else { .Bundle }, end: "$end", fps: "${s.fps}",
+    }
+}
+
+fn edit_tool(mut t: Tools, field: ToolField, move value: str) {
+    match field {
+        .Start => t.start = move value
+        .End => t.end = move value
+        .Step => t.step = move value
+        .Fps => t.fps = move value
+        .Path => t.path = move value
+    }
+}
+
+pub fn tool_message(mut s: State, move msg: ToolMsg) {
+    if msg is .Cancel {
+        if s.tools.movie_active {
+            s.tools.task = .Abort
+        } else {
+            s.tools = Tools {}
+        }
+        return
+    }
+    if tool_pending(s.tools) { return }
+    if msg is .Export { tools_open(mut s); return }
+    if !s.tools.active { return }
+    s.tools.error = ""
+    match move msg {
+        .Page(page) => {
+            if s.is_3d && (page == .Tiff || page == .Bundle) { return }
+            if page == .Movie && time_count(s) < 2 { return }
+            s.tools.page = page
+            if page == .Movie { s.tools.estimated_bytes_per_pixel = movie_compression(s) }
+        }
+        .Edit(field, value) => edit_tool(mut s.tools, field, move value)
+        .Region(on) => {
+            s.tools.crop = on && has_region(s)
+            if s.tools.page == .Movie { s.tools.estimated_bytes_per_pixel = movie_compression(s) }
+        }
+        .Continue => {
+            s.tools.task = if s.tools.destination == .Setup { .Choose } else { .Save }
+        }
+        .Back => {
+            s.tools.destination = .Setup
+            s.tools.conflicts.clear()
+            s.tools.task = .Idle
+        }
+        _ => {}
+    }
+}
+
+// Called once after dispatching each batch of input and before presentation.
+pub fn tick_tools(mut s: State, mut encoder: MovieEncoder) -> bool
+    needs { ui.desktop.Host, Reader, std.tasks.Tasks, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    if !tool_pending(s.tools) { return false }
+    try {
+        tick_export(mut s, mut encoder)?
+    } catch {
+        ProcessingError { message } => {
+            if s.tools.movie_active {
+                abort_movie(mut encoder)
+                restore_movie(mut s)
+            }
+            s.tools.task = .Idle
+            s.tools.error = message
+        }
+    }
+    true
+}
